@@ -39,3 +39,7 @@ knee/runs/run_tests.log
 # pilot mode: bundled helper and OpenSim cross-check outputs (regenerable)
 web/scripts/.physics_sample.mjs
 live/samples/
+
+# spike: full-body model (MuscleMimic MyoFullBody)
+web/public/fullbody/
+vendor_fullbody/

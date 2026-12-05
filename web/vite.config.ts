@@ -10,6 +10,7 @@ export default defineConfig({
   base: './',
   define: { __APP_COMMIT__: JSON.stringify(commit), __APP_VERSION__: JSON.stringify(process.env.npm_package_version ?? '0') },
   server: { port: 5193 },
+  optimizeDeps: { exclude: ['@mujoco/mujoco'] },   // keep its .wasm next to the module (pre-bundling breaks the path)
   preview: { port: 5194 },
   build: {
     target: 'es2022', chunkSizeWarningLimit: 900,
