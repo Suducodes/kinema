@@ -41,5 +41,4 @@ web/scripts/.physics_sample.mjs
 live/samples/
 
 # spike: full-body model (MuscleMimic MyoFullBody)
-web/public/fullbody/
 vendor_fullbody/

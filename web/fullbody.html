@@ -2,16 +2,71 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Full-body speed test · KINEMA</title>
-  <style>
-    body { margin: 0; padding: 24px; background: #0d1215; color: #e9e4d8; font: 14px/1.5 system-ui, sans-serif; }
-    pre { background: #11171a; border: 1px solid #22292d; border-radius: 10px; padding: 14px; white-space: pre-wrap; font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Full-Body Twin · KINEMA</title>
+  <meta name="description" content="Full-body musculoskeletal twin in the browser: 416 muscles (MyoFullBody) driven by your camera, with MuJoCo inverse dynamics and muscle effort estimated live on your device." />
+  <meta name="theme-color" content="#0d1215" />
+  <link rel="icon" type="image/png" href="/icons/favicon-64.png" />
 </head>
-<body>
-  <h2>MyoFullBody in MuJoCo WASM: speed test</h2>
-  <pre id="out">Loading…</pre>
-  <script type="module" src="/src/fullbody/spike.ts"></script>
+<body class="fb-page">
+  <canvas id="stage"></canvas>
+  <div class="loading" id="loading"><span id="loading-text">Building the full body</span><i></i></div>
+
+  <header class="fb-mast">
+    <div class="eyebrow">KINEMA <b>·</b> Full-body twin <b>·</b> beta</div>
+    <h1>416 muscles, live</h1>
+    <p>Your movement drives a full-body musculoskeletal model: legs, hips, spine, shoulders, arms and hands. MuJoCo works out the joint torques and every muscle shares the load, on this device.</p>
+    <div class="fb-chips"><span id="st-src" class="chip">Demo</span><span id="st-fps" class="chip">– fps</span><span id="st-ms" class="chip">– ms</span></div>
+  </header>
+
+  <nav class="fb-controls">
+    <div class="seg" id="move">
+      <button data-move="squat" aria-pressed="true">Squat</button>
+      <button data-move="lunge">Lunge</button>
+      <button data-move="jump">Jump</button>
+    </div>
+    <button class="pill accent" id="btn-camera">Use my camera</button>
+    <div class="seg" id="look">
+      <button data-look="muscles" aria-pressed="true">Muscles</button>
+      <button data-look="xray">X-ray</button>
+      <button data-look="bones">Bones</button>
+    </div>
+    <div class="seg" id="view">
+      <button data-view="front">Front</button>
+      <button data-view="side">Side</button>
+      <button data-view="three" aria-pressed="true">3/4</button>
+    </div>
+  </nav>
+
+  <aside class="fb-panel" id="panel">
+    <nav class="fb-tabs" id="tabs">
+      <button data-tab="joints" aria-selected="true">Joints</button>
+      <button data-tab="muscles">Muscles</button>
+      <button data-tab="check">Self-check</button>
+    </nav>
+    <div class="fb-pane on" id="tab-joints">
+      <div class="fb-cols"><span></span><b class="r">Right</b><b class="l">Left</b></div>
+      <div id="rows"></div>
+    </div>
+    <div class="fb-pane" id="tab-muscles">
+      <div class="fb-sub">Effort by region <em><i class="kr"></i>right <i class="kl"></i>left</em></div>
+      <div id="regions"></div>
+      <div class="fb-sub">Working hardest</div>
+      <ol class="fb-top" id="top"></ol>
+    </div>
+    <div class="fb-pane" id="tab-check">
+      <p class="fb-small">Runs the synthetic squat performer (known angles) through the whole full-body pipeline.</p>
+      <button class="pill" id="btn-check">Run self-check</button>
+      <div id="check"></div>
+    </div>
+  </aside>
+
+  <div class="tip" id="tip" hidden></div>
+  <div class="toast" id="toast"></div>
+  <div class="calib" id="calib" hidden><span>Stand tall, arms by your sides, whole body in view</span><b id="calib-n">3</b></div>
+  <div class="fb-pip" id="pip" hidden><video id="video" playsinline muted></video></div>
+  <footer class="fb-foot">Model: MyoFullBody (MuscleMimic, Apache-2.0; derived from OpenSim models incl. MoBL-ARMS, non-commercial). Physics: MuJoCo (Google DeepMind). Model estimate for research use; not a diagnostic measurement. <a href="live.html">Motion Twin →</a></footer>
+
+  <script type="module" src="/src/fullbody/main.ts"></script>
 </body>
 </html>

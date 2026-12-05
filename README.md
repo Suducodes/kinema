@@ -32,6 +32,27 @@ It installs as an app (web manifest + service worker; works offline once loaded)
 
 `live/export_twin.py` builds `web/public/live/` (bones GLB, muscle routes, moment-arm tables). Self-check on a synthetic squat: knee 0.5 deg, hip 2.2 deg, ankle 0.7 deg mean error; standing ground force 1.00 body weight.
 
+## Full-body twin (fullbody.html, beta)
+
+The same camera pipeline on a full-body model: MuscleMimic's **MyoFullBody** (416 Hill-type muscles: legs, pelvis, lumbar
+spine, shoulder girdles, arms, hands; the body DiffNeuSim uses) running in the browser on Google DeepMind's official
+**MuJoCo** WebAssembly build. Every frame:
+
+1. Pose: damped least-squares inverse kinematics of the model's joint centres onto targets rebuilt from the landmark
+   directions with the model's own bone lengths (37 independent motions; 51 coupled joints follow the model's couplings).
+2. Velocities and accelerations from a causal quadratic fit.
+3. Ground force: the external wrench MuJoCo inverse dynamics needs at the root, put on the feet (centre of pressure from
+   the moment balance, shared by where the centre of mass sits); joint torques = inverse dynamics minus J'F at each foot.
+4. Muscles: static optimisation over all 416 (min sum a^2 + sum (residual/sigma)^2) with MuJoCo moment arms and force-length.
+
+Person size: the model keeps its geometry; height scales results (gravity g/k in model space, forces x k, torques x k^2).
+Self-check (synthetic squat): knee 2.9, hip 3.6, ankle 0.9 deg mean error (the performer comes from a different skeleton),
+standing ground force 1.00 BW, about 2 ms per frame for pose + physics + muscles on a laptop.
+Limits: passive muscle force is left out (several MyoFullBody muscles are passively stretched at neutral standing and the
+model balances them with joint springs); the synthetic jump is not ballistic, so its flight phase shows a large residual.
+Licences: MyoFullBody Apache-2.0 (NOTICE in web/public/fullbody), derived from OpenSim models including MoBL-ARMS
+(non-commercial use); MuJoCo Apache-2.0.
+
 ## Pilot measurement mode (knee-angle validation)
 
 Opt-in screen in the Motion Twin (top bar **Pilot**, or the menu). It collects knee-angle validation data on a laptop webcam
