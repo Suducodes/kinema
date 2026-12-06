@@ -161,6 +161,9 @@ export class AnatomyView {
     g.setAttribute('aU', new THREE.BufferAttribute(u, 2, true));
     g.setAttribute('aW', new THREE.BufferAttribute(w, 1, true));
     g.setAttribute('aB', new THREE.BufferAttribute(b, 4, false));
+    // four-bone skin weights (made in Blender) when the asset has them, else the two-body blend in aB
+    const skin4 = !!ml.head.arrays.sb;
+    if (skin4) { g.setAttribute('aS', new THREE.BufferAttribute(ml.get<Uint8Array>('sb'), 4, false)); g.setAttribute('aSW', new THREE.BufferAttribute(ml.get<Uint8Array>('sw'), 4, true)); }
     g.setAttribute('aM', new THREE.BufferAttribute(mid, 1));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
     this.stats = { verts: pos.length / 3, tris: idx.length / 3, bytes: 0, lod };
@@ -172,6 +175,7 @@ export class AnatomyView {
     const SKIN = /* glsl */`
       uniform highp sampler2D uBody; uniform highp sampler2D uPath; uniform float uNS; uniform vec3 uBoxLo; uniform vec3 uBoxSize; uniform float uHi;
       attribute vec2 aK; attribute vec2 aU; attribute float aW; attribute vec4 aB; attribute float aM;
+      ${skin4 ? 'attribute vec4 aS; attribute vec4 aSW;' : ''}
       varying float vAct; varying float vU; varying float vMapped; varying float vHi;
       mat4 bodyMat(float b) {
         int i = int(b + 0.5);
@@ -186,8 +190,7 @@ export class AnatomyView {
       }`;
     const BEGIN = /* glsl */`
       vec3 p0 = uBoxLo + position * uBoxSize;
-      float al = aB.z / 255.0;
-      mat4 Mb = bodyMat(aB.x) * (1.0 - al) + bodyMat(aB.y) * al;
+      ${skin4 ? 'mat4 Mb = (bodyMat(aS.x) * aSW.x + bodyMat(aS.y) * aSW.y + bodyMat(aS.z) * aSW.z + bodyMat(aS.w) * aSW.w) / max(aSW.x + aSW.y + aSW.z + aSW.w, 1e-4);' : 'float al = aB.z / 255.0; mat4 Mb = bodyMat(aB.x) * (1.0 - al) + bodyMat(aB.y) * al;'}
       vec3 transformed = (Mb * vec4(p0, 1.0)).xyz;
       vAct = 0.0; vMapped = 0.0; vU = aU.x; vHi = abs(aM - uHi) < 0.5 ? 1.0 : 0.0;
       if (aW > 0.0) {
@@ -200,8 +203,7 @@ export class AnatomyView {
         vMapped = aB.w > 0.5 ? 0.0 : 1.0; vAct = (w1 * a1 + w2 * a2) * vMapped;
       }`;
     const NORMAL = /* glsl */`
-      float alN = aB.z / 255.0;
-      mat4 MbN = bodyMat(aB.x) * (1.0 - alN) + bodyMat(aB.y) * alN;
+      ${skin4 ? 'mat4 MbN = (bodyMat(aS.x) * aSW.x + bodyMat(aS.y) * aSW.y + bodyMat(aS.z) * aSW.z + bodyMat(aS.w) * aSW.w) / max(aSW.x + aSW.y + aSW.z + aSW.w, 1e-4);' : 'float alN = aB.z / 255.0; mat4 MbN = bodyMat(aB.x) * (1.0 - alN) + bodyMat(aB.y) * alN;'}
       vec3 objectNormal = normalize(mat3(MbN) * normal);
       #ifdef USE_TANGENT
       vec3 objectTangent = vec3(1.0, 0.0, 0.0);

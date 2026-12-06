@@ -4,7 +4,7 @@
 //   3. bind: each vertex -> its two nearest tendon paths (actuator, position u along it, weight) and the two bodies
 //      the path runs between at u (linear blend), or the nearest bodies for muscles the model does not have
 // Inputs: ../.zanatomy/{extract.json,extract.bin,model.json,model_bones.bin}. Usage: npm run anatomy-build
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 
 // twin: 'full' = MyoFullBody on MuJoCo (spine page), 'live' = the Motion Twin (Lenhart skeleton, 44 muscles per side)
@@ -346,8 +346,8 @@ function relayFinger(P: V3, zname: string): V3 {
 }
 
 // ---- 3. bind and write ----
-type Lod = { pos: number[]; nrm: number[]; k1: number[]; k2: number[]; u1: number[]; u2: number[]; w: number[]; b1: number[]; b2: number[]; al: number[]; fl: number[]; idx: number[]; ranges: number[] };
-const newLod = (): Lod => ({ pos: [], nrm: [], k1: [], k2: [], u1: [], u2: [], w: [], b1: [], b2: [], al: [], fl: [], idx: [], ranges: [] });
+type Lod = { pos: number[]; nrm: number[]; k1: number[]; k2: number[]; u1: number[]; u2: number[]; w: number[]; b1: number[]; b2: number[]; al: number[]; fl: number[]; idx: number[]; ranges: number[]; sb: number[]; sw: number[] };
+const newLod = (): Lod => ({ pos: [], nrm: [], k1: [], k2: [], u1: [], u2: [], w: [], b1: [], b2: [], al: [], fl: [], idx: [], ranges: [], sb: [], sw: [] });
 const lods = [newLod(), newLod()];
 const muscles: { name: string; acts: string[] }[] = [];
 const normalsOf = (pos: number[], idx: Uint32Array | number[], v0: number, nv: number) => {
@@ -362,6 +362,16 @@ const normalsOf = (pos: number[], idx: Uint32Array | number[], v0: number, nv: n
   for (let v = 0; v < nv; v++) { const l = Math.hypot(n[3 * v], n[3 * v + 1], n[3 * v + 2]) || 1; n[3 * v] /= l; n[3 * v + 1] /= l; n[3 * v + 2] /= l; }
   return n;
 };
+// weights made in Blender (blender/anatomy/rig.py): four bones per vertex, masked to the bones a muscle can plausibly follow
+const RIGW = [0, 1].map((L) => { const f = `${MSRC}/rig_lod${L}_w.bin`; if (TWIN !== 'live' || !existsSync(f)) return null; const b = readFileSync(f), n = b.length / 20; return { i: new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + 4 * n)), w: new Float32Array(b.buffer.slice(b.byteOffset + 4 * n, b.byteOffset + 20 * n)) }; });
+function rigAllow(zname: string, hasActs: boolean): RegExp {
+  const sd = zname.endsWith('.l') ? 'L' : 'R';
+  if (hasActs || LIMB_MUSCLE.test(zname)) return new RegExp(`^(pelvis|(femur|tibia|foot)_${sd})$`);
+  if (ARMLIKE.test(zname)) return new RegExp(`^(torso|${/latissimus/i.test(zname) ? 'pelvis|' : ''}(humerus|forearm|radius|hand|(thumb|index|middle|ring|little)_[pmd])_${sd})$`);
+  if (/masseter|temporalis|pterygoid/i.test(zname)) return /^head$/;
+  if (/sternocleido|scalen|splenius|longus colli|capitis/i.test(zname)) return /^(torso|head)$/;
+  return /^(pelvis|torso|head)$/;
+}
 const t0 = Date.now();
 let unmappedNames: string[] = [];
 for (const m of ex.muscles) {
@@ -397,8 +407,40 @@ for (const m of ex.muscles) {
         const nb = nearBodies(x, y, z, m.name);
         D.k1.push(0xffff); D.k2.push(0xffff); D.u1.push(0); D.u2.push(0); D.w.push(0); D.b1.push(nb.b1); D.b2.push(nb.b2); D.al.push(nb.al);
       }
+      {   // four-bone skin weights from the Blender rig, masked; vertices the rig cannot place keep the two-body blend
+        const R = RIGW[L]; const allow = rigAllow(m.name, acts.length > 0 && own.length > 0);
+        const ids = [0, 0, 0, 0], ws = [0, 0, 0, 0]; let tot = 0;
+        if (R) for (let k = 0; k < 4; k++) { const bi = R.i[4 * (v0 + v) + k], wk = R.w[4 * (v0 + v) + k]; if (wk > 0 && allow.test(md.bodies[bi].name)) { ids[k] = bi; ws[k] = wk; tot += wk; } }
+        if (!R || tot < 0.35) { const nb = nearBodies(x, y, z, m.name, allow, 9e-4); ids[0] = nb.b1; ids[1] = nb.b2; ws[0] = 1 - nb.al; ws[1] = nb.al; ws[2] = ws[3] = 0; tot = 1; }
+        for (let k = 0; k < 4; k++) { D.sb.push(ids[k]); D.sw.push(ws[k] / tot); }
+      }
     }
   }
+}
+// ---- hand the fitted meshes and the skeleton to Blender (blender/anatomy/rig.py makes the weights; read back below) ----
+if (TWIN === 'live') {
+  const bp = (n: string): V3 => md.bodies[bodyIx.get(n)!].pos as V3;
+  const parentOf = (n: string): string | null => {
+    const sd = n.slice(-1);
+    if (n === 'pelvis') return null; if (n === 'torso') return 'pelvis'; if (n === 'head') return 'torso';
+    if (/^humerus/.test(n)) return 'torso'; if (/^forearm/.test(n)) return `humerus_${sd}`; if (/^radius/.test(n)) return `forearm_${sd}`; if (/^hand/.test(n)) return `radius_${sd}`;
+    const f = n.match(/^(thumb|index|middle|ring|little)_([pmd])_/); if (f) return f[2] === 'p' ? `hand_${sd}` : `${f[1]}_${f[2] === 'm' ? 'p' : 'm'}_${sd}`;
+    if (/^femur/.test(n)) return 'pelvis'; if (/^(tibia|patella)/.test(n)) return `femur_${sd}`; if (/^foot/.test(n)) return `tibia_${sd}`;
+    return null;
+  };
+  const kids = new Map<string, string[]>(); for (const b of md.bodies) { const pa = parentOf(b.name); if (pa) (kids.get(pa) ?? kids.set(pa, []).get(pa)!).push(b.name); }
+  const bones = md.bodies.map((b) => {
+    const head = b.pos as V3, ch = (kids.get(b.name) ?? []).filter((c) => !/^patella/.test(c)); let tail: V3;
+    if (ch.length) { tail = [0, 0, 0]; for (const c of ch) { const q = bp(c); for (let a = 0; a < 3; a++) tail[a] += q[a] / ch.length; } }
+    else if (/^foot/.test(b.name)) tail = [head[0], head[1] + 0.02, head[2] + 0.2];
+    else if (/^head/.test(b.name)) tail = [head[0], head[1] + 0.2, head[2]];
+    else if (/_d_/.test(b.name)) { const pa = bp(parentOf(b.name)!); tail = [head[0] + 0.85 * (head[0] - pa[0]), head[1] + 0.85 * (head[1] - pa[1]), head[2] + 0.85 * (head[2] - pa[2])]; }
+    else tail = [head[0], head[1] - 0.05, head[2]];
+    if (Math.hypot(tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]) < 0.01) tail = [head[0], head[1] - 0.02, head[2]];
+    return { name: b.name, parent: parentOf(b.name), head, tail };
+  });
+  writeFileSync(`${MSRC}/rig_in.json`, JSON.stringify({ bones, muscles: ex.muscles.map((m: { name: string }) => m.name), ranges: lods.map((D) => D.ranges) }));
+  lods.forEach((D, L) => { writeFileSync(`${MSRC}/rig_lod${L}_pos.f32`, Buffer.from(new Float32Array(D.pos).buffer)); writeFileSync(`${MSRC}/rig_lod${L}_idx.u32`, Buffer.from(new Uint32Array(D.idx).buffer)); });
 }
 console.log('bound', ex.muscles.length, 'muscles in', ((Date.now() - t0) / 1000).toFixed(1), 's; no actuator:', [...new Set(unmappedNames.map((n) => n.replace(/\.(l|r)$/, '')))].join(', '));
 
@@ -455,6 +497,7 @@ lods.forEach((D, L) => {
   w.add('k', Uint16Array.from(D.k1.flatMap((k, i) => [k, D.k2[i]])));
   w.add('u', Uint16Array.from(D.u1.flatMap((u, i) => [Math.round(u * 65535), Math.round(D.u2[i] * 65535)])));
   w.add('w', Uint8Array.from(D.w, (v) => Math.round(v * 255)));
+  if (RIGW[L]) { w.add('sb', Uint8Array.from(D.sb)); w.add('sw', Uint8Array.from(D.sw, (v) => Math.round(v * 255))); }
   w.add('b', Uint8Array.from(D.b1.flatMap((b, i) => [b, D.b2[i], Math.round(D.al[i] * 255), D.fl[i]])));
   // indices local to each muscle (uint16), offsets in ranges
   w.add('idx', Uint16Array.from(D.idx)); w.add('ranges', Uint32Array.from(D.ranges));

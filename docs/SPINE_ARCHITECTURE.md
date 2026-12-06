@@ -321,6 +321,13 @@ imported as they are. Instead `build.ts live` refits the same Z-Anatomy extracti
 - The live twin is y-up, so the quantisation box is per twin (a MuJoCo-frame box clamped the upper body into a line: caught on the first render).
 - The page's tube muscles and the replaced bones are hidden when the anatomy is ready; the softbox environment, floor, shadows and X-ray
   layers are the page's own. The torso is one rigid segment there (L5/S1), no arm or trunk routes, no discs.
+- **Rigging in Blender.** The first live build bound each vertex to two bodies by distance, which folded poorly (knee tendons stayed
+  straight, finger tendons trailed past the fingertips). `blender/anatomy/rig.py` now makes an armature from the 49 segments and
+  binds the fitted muscle meshes with automatic weights (about 3 s for 130k vertices; 830 vertices in 7 muscles the solver cannot
+  reach fall back to capsule-distance weights). The build masks each muscle to the bones it can follow (leg: pelvis, thigh, shin,
+  foot of its side; arm: torso, arm and finger segments; head muscles: head), keeps four bones per vertex and writes `sb`/`sw`;
+  vertices left with under 35% of their weight after masking use the two-body blend. Finger tendons are first laid along the
+  twin's finger chains (`relayFinger`). The Spine page keeps the two-body format (no `sb`).
 - Checks after the change: spine self-test 20/20 (10 reported), full-body page knee 2.9 deg / hip 3.6 deg / ankle 0.9 deg / standing 1.00 BW,
   `spine-test` passes, `tsc` clean; live demo ran at about 35 fps in the small in-app pane (LOD 1). Phone not yet measured.
 
