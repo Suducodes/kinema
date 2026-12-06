@@ -1,0 +1,15 @@
+Anatomy meshes in this folder (muscles_lod0.bin, muscles_lod1.bin, shared.bin)
+
+Derived from Z-Anatomy, "The libre 3D atlas of anatomy" (https://github.com/Z-Anatomy/Models-of-human-anatomy),
+licensed under Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0):
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Z-Anatomy models are derived from BodyParts3D, The Database Center for Life Science (DBCLS),
+licensed CC BY-SA 2.1 Japan: https://dbarchive.biosciencedbc.jp/en/bodyparts3d/download.html
+Z-Anatomy authors: Gauthier Kervyn (design, 3D, anatomy), Marcin Zielinski (Blender add-on), Kousaku Okubo (BodyParts3D).
+
+Changes made by KINEMA (blender/anatomy/extract.py, web/scripts/anatomy/build.ts):
+selected muscles, bones and lumbar discs; decimated; warped onto the MyoFullBody skeleton by per-bone similarity
+fits; quantised; bound to the model's muscle paths for animation.
+
+These derived files are distributed under the same licence, CC BY-SA 4.0. The rest of KINEMA is under its own licence.
