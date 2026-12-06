@@ -77,6 +77,8 @@ export class AnatomyView {
   readonly group = new THREE.Group();
   look: AnatomyLook = 'muscles';
   ready = false;
+  /** Four-bone (Blender-rigged) skin: the vertices already follow the bones, so the path adds no displacement. */
+  private skin4 = false;
   readonly boneBodies = new Set<number>();          // bodies drawn with Z-Anatomy bones (hide the model's own there)
   private ns = 16; private nu = 0; private nbody = 0;
   private bodyNeutralInv = new Float32Array(0);     // per body: 3x4 inverse of the neutral transform
@@ -163,6 +165,7 @@ export class AnatomyView {
     g.setAttribute('aB', new THREE.BufferAttribute(b, 4, false));
     // four-bone skin weights (made in Blender) when the asset has them, else the two-body blend in aB
     const skin4 = !!ml.head.arrays.sb;
+    this.skin4 = skin4;
     if (skin4) { g.setAttribute('aS', new THREE.BufferAttribute(ml.get<Uint8Array>('sb'), 4, false)); g.setAttribute('aSW', new THREE.BufferAttribute(ml.get<Uint8Array>('sw'), 4, true)); }
     g.setAttribute('aM', new THREE.BufferAttribute(mid, 1));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
@@ -340,8 +343,10 @@ export class AnatomyView {
           const vb = M[B + 4 * i] * x0 + M[B + 4 * i + 1] * y0 + M[B + 4 * i + 2] * z0 + M[B + 4 * i + 3];
           const v = va + (vb - va) * al; if (i === 0) rx = v; else if (i === 1) ry = v; else rz = v;
         }
-        pt[row] = px; pt[row + 1] = py; pt[row + 2] = pz; pt[row + 3] = bul;
-        pt[row + 4] = px - rx; pt[row + 5] = py - ry; pt[row + 6] = pz - rz; pt[row + 7] = act[k];
+        pt[row + 3] = bul; pt[row + 7] = act[k];
+        if (this.skin4) {   // rigged skin: bulge about where the bones carry the path sample, no extra displacement
+          pt[row] = rx; pt[row + 1] = ry; pt[row + 2] = rz; pt[row + 4] = pt[row + 5] = pt[row + 6] = 0;
+        } else { pt[row] = px; pt[row + 1] = py; pt[row + 2] = pz; pt[row + 4] = px - rx; pt[row + 5] = py - ry; pt[row + 6] = pz - rz; }
       }
     }
     this.pathTex.needsUpdate = true;
