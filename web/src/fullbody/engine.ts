@@ -26,6 +26,19 @@ export type Side = 'R' | 'L';
 const DEG = 180 / Math.PI;
 const toMj = (v: THREE.Vector3, out: Float64Array, o = 0) => { out[o] = v.x; out[o + 1] = -v.z; out[o + 2] = v.y; };
 
+/**
+ * Optional add-ons (the spine page installs these): a pose prior target per dof, extra passive generalised
+ * forces the muscles do not have to produce, and a call before each pose fit with the frame.
+ */
+export interface EngineHooks {
+  /** Called once per frame before the pose fit. */
+  prepare?: (f: EngineFrame) => void;
+  /** Prior target (qpos value) and weight for a dof, or undefined to keep the default (neutral). */
+  prior?: (dof: number, name: string) => { target: number; w: number } | undefined;
+  /** Add passive generalised forces (N m, person's units, independent dofs) into gen; called after inverse dynamics. */
+  passive?: (gen: Float64Array) => void;
+}
+
 interface Coupling { dep: number; ind: number; c: Float64Array; x0: number; y0: number; depQ: number; indQ: number }
 interface Target { lm: number; body: number; off: Float64Array<ArrayBufferLike>; w: number; name: string }
 
@@ -34,7 +47,7 @@ function sigmaFor(name: string) {
   if (/^hip_flexion|^knee_angle_[rl]$|^ankle_angle/.test(name)) return 2;
   if (/^hip_adduction/.test(name)) return 4;
   if (/^hip_rotation|^subtalar|^mtp/.test(name)) return 10;
-  if (/^flex_extension|^lat_bending|^axial_rotation/.test(name)) return 5;
+  if (/^flex_extension|^lat_bending|^axial_rotation|^L\d_L\d_(FE|LB|AR)$/.test(name)) return 5;
   if (/^elv_angle|^shoulder_elv|^shoulder_rot/.test(name)) return 3;
   if (/^elbow_flex/.test(name)) return 2;
   if (/^pro_sup|^deviation|^flexion_/.test(name)) return 3;
@@ -72,6 +85,10 @@ export class FullBodyEngine {
   /** Lowest point of each foot (heel, toe tip) as body-local offsets, for floor contact. */
   private readonly footPts: { body: number; off: Float64Array<ArrayBufferLike>; side: Side }[] = [];
   private readonly calcn: Record<Side, number>;
+  private readonly baseIpos: Float64Array;
+  private readonly hand: Record<Side, number>;
+  /** Grip point of each hand (body-local, model space): the middle of the palm. */
+  private gripLocal: Record<Side, Float64Array> | null = null;
   private readonly bodyId: (n: string) => number;
 
   // person
@@ -100,7 +117,26 @@ export class FullBodyEngine {
   soCost = 0;
   readonly ms = { ik: 0, dyn: 0, so: 0 };
   private share = 0.5;
+  /** Fix the right foot's share of the ground force (0-1) instead of following the centre of mass (tests). */
+  fixedShare: number | null = null;
   private lastT = -1;
+  hooks: EngineHooks = {};
+  /** Passive generalised forces from hooks (person's units), per dof; muscles produce tau - passiveGen. */
+  readonly passiveGen: Float64Array;
+  /**
+   * Coupled dofs the muscles must balance on their own instead of folded onto their independent dof. The
+   * couplings fix how the joints move together; they cannot carry load, so a joint's moment must come from muscles
+   * (and passive tissue) at that joint. Empty = all folded (the original sharing).
+   */
+  unfold = new Set<number>();
+  /** Coupled dofs treated as locked in the muscle sharing: neither folded nor balanced (their body moves rigidly with its parent). */
+  lockDeps = new Set<number>();
+  /** Per-dof residual allowance (N m) overriding the defaults in the muscle sharing. */
+  sigmaOverride = new Map<number, number>();
+  /** Net generalised forces per dof (person's units), not folded. */
+  readonly tauRaw: Float64Array;
+  /** Held load (kg) and the hands holding it. */
+  heldKg = 0; heldHands: 'both' | 'R' | 'L' = 'both';
 
   constructor(readonly fb: FullBodyModel) {
     const { mj, model: m, data: d } = fb;
@@ -144,6 +180,8 @@ export class FullBodyEngine {
     // masses (scaled to the person later) and the model's standing height and feet
     this.baseMass = Float64Array.from(m.body_mass as Float64Array);
     this.baseInertia = Float64Array.from(m.body_inertia as Float64Array);
+    this.baseIpos = Float64Array.from(m.body_ipos as Float64Array);
+    this.hand = { R: this.bodyId('lunate_r'), L: this.bodyId('lunate_l') };
     this.modelMass = this.baseMass.reduce((a, b) => a + b, 0);
     mj.mj_resetData(m, d); mj.mj_kinematics(m, d);
     const { min, max } = this.meshBounds();
@@ -181,7 +219,7 @@ export class FullBodyEngine {
       };
     }
     this.qvel = new Float64Array(this.nv); this.qacc = new Float64Array(this.nv);
-    this.tau = new Float64Array(this.nv); this.residual = new Float64Array(this.nv);
+    this.tau = new Float64Array(this.nv); this.residual = new Float64Array(this.nv); this.passiveGen = new Float64Array(this.nv); this.tauRaw = new Float64Array(this.nv);
     this.act = new Float32Array(this.nu); this.force = new Float32Array(this.nu);
     this.vFit = new QuadFit(this.nv, 0.26, 16);
     this.pAcc = new Float64Array(this.nv);
@@ -197,11 +235,54 @@ export class FullBodyEngine {
     const r = massKg / this.modelMass, bm = this.m.body_mass as Float64Array, bi = this.m.body_inertia as Float64Array;
     for (let i = 0; i < bm.length; i++) bm[i] = this.baseMass[i] * r;
     for (let i = 0; i < bi.length; i++) bi[i] = this.baseInertia[i] * r;
+    (this.m.body_ipos as Float64Array).set(this.baseIpos);
+    this.addHeldLoad();
+    this.updateSubtreeMass();
     // geometry stays the model's: in model space gravity is g / k, so forces come out / k and torques / k^2
     (this.m.opt.gravity as Float64Array)[2] = -9.81 / this.k;
     this.strength = Math.pow(massKg / this.modelMass, 2 / 3);
   }
   private strength = 1;
+
+  /** A held object (kg) as a point mass at the palm of the holding hand(s); the camera cannot weigh it. */
+  setHeldLoad(kg: number, hands: 'both' | 'R' | 'L' = 'both') {
+    this.heldKg = Math.max(0, kg); this.heldHands = hands;
+    this.setPerson(this.heightM, this.massKg);
+  }
+  private addHeldLoad() {
+    if (this.heldKg <= 0) return;
+    const bm = this.m.body_mass as Float64Array, ip = this.m.body_ipos as Float64Array;
+    if (!this.gripLocal) this.gripLocal = this.findGrips();
+    const sides: Side[] = this.heldHands === 'both' ? ['R', 'L'] : [this.heldHands];
+    for (const s of sides) {
+      const b = this.hand[s], add = this.heldKg / sides.length, g = this.gripLocal[s], m0 = bm[b];
+      // the body's centre of mass moves toward the grip; inertia of the load about it is neglected (point mass)
+      for (let a = 0; a < 3; a++) ip[3 * b + a] = (ip[3 * b + a] * m0 + g[a] * add) / (m0 + add);
+      bm[b] = m0 + add;
+    }
+  }
+  /** Palm centre: halfway between the wrist (lunate origin) and the knuckle line (index and little finger bases). */
+  private findGrips() {
+    const { mj, m, d } = this, keep = Float64Array.from(d.qpos as Float64Array);
+    (d.qpos as Float64Array).set(this.q0); mj.mj_kinematics(m, d);
+    const out = {} as Record<Side, Float64Array>, xp = d.xpos as Float64Array;
+    for (const [s, sl] of [['R', 'r'], ['L', 'l']] as const) {
+      const a = this.bodyId(`2proxph_${sl}`), b = this.bodyId(`5proxph_${sl}`), h = this.hand[s];
+      const p = new THREE.Vector3((xp[3 * a] + xp[3 * b]) / 2, (xp[3 * a + 1] + xp[3 * b + 1]) / 2, (xp[3 * a + 2] + xp[3 * b + 2]) / 2);
+      const w = new THREE.Vector3(xp[3 * h], xp[3 * h + 1], xp[3 * h + 2]);
+      out[s] = this.toLocal(h, w.lerp(p, 0.5));
+    }
+    (d.qpos as Float64Array).set(keep); mj.mj_kinematics(m, d);
+    return out;
+  }
+  /** World position (model space) of a hand's grip point. */
+  gripWorld(s: Side) { if (!this.gripLocal) this.gripLocal = this.findGrips(); return this.worldPoint(this.hand[s], this.gripLocal[s], new Float64Array(3)); }
+  /** MuJoCo caches subtree masses at compile time (mj_setConst); they must follow mass changes or subtree_com is wrong. */
+  private updateSubtreeMass() {
+    const m = this.m, bm = m.body_mass as Float64Array, sm = m.body_subtreemass as Float64Array, par = m.body_parentid as Int32Array;
+    sm.set(bm);
+    for (let b = m.nbody - 1; b > 0; b--) sm[par[b]] += sm[b];
+  }
   /**
    * Passive muscle force is left out of the sharing by default: in this model several muscles are passively
    * stretched at neutral standing (rectus abdominis ~300 N), which MuscleMimic balances with joint springs
@@ -307,9 +388,10 @@ export class FullBodyEngine {
       for (let a = 0; a < nI; a++) {
         const v = this.ikDofs[a];
         if (v < 6) { H[a * nI + a] += v < 3 ? 1e6 : 1e-4; continue; }   // root translation is set by the hips, not fitted here
-        const qi = this.qposOf(v), pr = priorFor(this.dofName[v]);
+        const qi = this.qposOf(v), hp = this.hooks.prior?.(v, this.dofName[v]);
+        const pr = hp ? hp.w : priorFor(this.dofName[v]), tq = hp ? hp.target : this.q0[qi];
         H[a * nI + a] += 0.002 + pr;
-        g[a] += -pr * (q[qi] - this.q0[qi]) - 0.002 * (q[qi] - prev[qi]);
+        g[a] += -pr * (q[qi] - tq) - 0.002 * (q[qi] - prev[qi]);
       }
       solveSPD(H, g, dq, nI);
       // apply: root rotation in the root's local frame (quaternion), hinges additive
@@ -387,6 +469,7 @@ export class FullBodyEngine {
       const s = this.estimateScale(f);
       if (s) { this.scaleSamples.push(s); if (this.scaleSamples.length > 90) this.scaleSamples.shift(); const sorted = [...this.scaleSamples].sort((a, b) => a - b); this.lmScale = sorted[Math.floor(sorted.length / 2)]; }
     }
+    this.hooks.prepare?.(f);
     this.ikError = this.fitPose(f, this.lastT < 0 ? 25 : 4);
     this.placeOnFloor(f);
     this.ms.ik = performance.now() - t0;
@@ -407,6 +490,14 @@ export class FullBodyEngine {
     }
     this.qHist.push({ t: f.t, q: qc }); if (this.qHist.length > 4) this.qHist.shift();
     this.lastT = f.t;
+    this.ms.dyn = performance.now() - t1;
+    this.solveLoads();
+  }
+
+  /** Steps 3-5 for the current qpos, qvel and qacc (this.qvel / this.qacc). */
+  private solveLoads() {
+    const { mj, m, d } = this, q = d.qpos as Float64Array;
+    const t1 = performance.now();
     (d.qvel as Float64Array).set(this.qvel); (d.qacc as Float64Array).set(this.qacc);
     // ---- 3. inverse dynamics: the total external force the motion needs; 4. the ground supplies it at the
     // feet, and what is left on each joint is the joints' own (muscle) torque
@@ -416,11 +507,14 @@ export class FullBodyEngine {
     this.groundForce(qi);
     this.rootResidual = Math.hypot(qi[0], qi[1], qi[2]) * this.k;
     this.tau.fill(0);
-    for (let v = 6; v < this.nv; v++) this.tau[v] = qi[v] * k2;
+    for (let v = 6; v < this.nv; v++) this.tau[v] = this.tauRaw[v] = qi[v] * k2;
     for (const c of this.couplings) if (c.ind >= 0) this.tau[c.ind] += this.dCoupling(c, q) * qi[c.dep] * k2;
     const sc = d.subtree_com as Float64Array;
     this.com.set(sc[3], sc[5], -sc[4]).multiplyScalar(1);   // body 1 (the whole body), back to y-up (model space)
-    this.ms.dyn = performance.now() - t1;
+    mj.mj_rnePostConstraint(m, d);   // body interaction forces (cfrc_int), for joint loads
+    this.passiveGen.fill(0);
+    this.hooks.passive?.(this.passiveGen);
+    this.ms.dyn += performance.now() - t1;
     // ---- 5. muscles
     const t2 = performance.now();
     this.shareMuscles();
@@ -443,6 +537,28 @@ export class FullBodyEngine {
     mj.mj_kinematics(m, d);
   }
   private needStand = false;
+
+  /**
+   * A held still pose (tests, what-if): qpos as given (couplings and limits applied), feet on the floor,
+   * zero velocity and acceleration, then inverse dynamics and muscles.
+   */
+  staticPose(qpos: Float64Array) {
+    const { mj, m, d } = this, q = d.qpos as Float64Array;
+    q.set(qpos); this.applyCouplings(q); this.clampLimits(q); mj.mj_kinematics(m, d);
+    this.placeOnFloor({ world: [], visibility: [], lift: null, t: 0 });
+    this.qvel.fill(0); this.qacc.fill(0);
+    this.ms.dyn = 0;
+    this.solveLoads();
+  }
+  /** The model's neutral pose (qpos). */
+  neutral() { return Float64Array.from(this.q0); }
+  /** qpos index of a joint by name. */
+  qIndex(name: string) { const j = this.jointName.indexOf(name); if (j < 0) throw new Error(`joint ${name} missing`); return (this.m.jnt_qposadr as Int32Array)[j]; }
+  /** dof index of a joint by name. */
+  dIndex(name: string) { const j = this.jointName.indexOf(name); if (j < 0) throw new Error(`joint ${name} missing`); return (this.m.jnt_dofadr as Int32Array)[j]; }
+  body(name: string) { return this.bodyId(name); }
+  /** Coupling slope d(dep)/d(ind) at the current pose for a dependent dof, or 0. */
+  couplingSlope(dep: number) { const c = this.couplings.find((x) => x.dep === dep); return c && c.ind >= 0 ? this.dCoupling(c, this.d.qpos as Float64Array) : 0; }
 
   /** Freeze the landmark scale and record the standing pelvis height (stand tall for this). */
   calibrate() { this.calibrated = true; this.needStand = true; }
@@ -469,7 +585,7 @@ export class FullBodyEngine {
     if (cR && cL) {
       const mR = fr[0].clone().add(fr[1]).multiplyScalar(0.5), mL = fl[0].clone().add(fl[1]).multiplyScalar(0.5), dv = mR.clone().sub(mL);
       const target = THREE.MathUtils.clamp(com.clone().sub(mL).dot(dv) / Math.max(dv.lengthSq(), 1e-6), 0, 1);
-      this.share += (target - this.share) * 0.25; wR = this.share;
+      this.share += (target - this.share) * 0.25; wR = this.fixedShare ?? this.share;
     }
     for (const s of ['R', 'L'] as Side[]) {
       const w = s === 'R' ? wR : 1 - wR, Fs = F.clone().multiplyScalar(w), [h, t] = s === 'R' ? fr : fl;
@@ -487,17 +603,21 @@ export class FullBodyEngine {
 
   // ---------------------------------------------------------------- 5. static optimisation
   private shareMuscles() {
-    const m = this.m, d = this.d, nu = this.nu, S = this.soDofs, nd = S.length;
+    const m = this.m, d = this.d, nu = this.nu, S = this.unfold.size ? [...this.soDofs, ...this.unfold] : this.soDofs, nd = S.length;
     const col = new Int32Array(this.nv).fill(-1); S.forEach((v, i) => (col[v] = i));
     const q = d.qpos as Float64Array;
     const dydx = new Map<number, { ind: number; f: number }>();
-    for (const c of this.couplings) if (c.ind >= 0) dydx.set(c.dep, { ind: c.ind, f: this.dCoupling(c, q) });
+    for (const c of this.couplings) if (c.ind >= 0 && !this.unfold.has(c.dep) && !this.lockDeps.has(c.dep)) dydx.set(c.dep, { ind: c.ind, f: this.dCoupling(c, q) });
     const mom = d.actuator_moment as Float64Array, rn = d.moment_rownnz as Int32Array, ra = d.moment_rowadr as Int32Array, ci = d.moment_colind as Int32Array;
     const len = d.actuator_length as Float64Array, lr = m.actuator_lengthrange as Float64Array, gp = m.actuator_gainprm as Float64Array, NG = gp.length / nu;
     const k = this.k;
     // per muscle: effective moment arms on the independent dofs (person's units: x k), capacity and passive force
     const arms: { idx: Int32Array; val: Float64Array }[] = [], cap = new Float64Array(nu), target = new Float64Array(nd);
-    for (let j = 0; j < nd; j++) target[j] = this.tau[S[j]];
+    if (!this.unfold.size) for (let j = 0; j < nd; j++) target[j] = this.tau[S[j]] - this.passiveGen[S[j]];
+    else {
+      for (let j = 0; j < nd; j++) target[j] = this.tauRaw[S[j]] - this.passiveGen[S[j]];
+      for (const [dep, { ind, f }] of dydx) if (col[ind] >= 0) target[col[ind]] += f * this.tauRaw[dep];
+    }
     for (let i = 0; i < nu; i++) {
       const acc = new Map<number, number>();
       for (let p = ra[i]; p < ra[i] + rn[i]; p++) {
@@ -516,7 +636,7 @@ export class FullBodyEngine {
       }
     }
     // active-set dual solve of min sum a^2 + sum (res/sigma)^2, 0 <= a <= 1
-    const sig = S.map((v) => sigmaFor(this.dofName[v]));
+    const sig = S.map((v) => this.sigmaOverride.get(v) ?? sigmaFor(this.dofName[v]));
     const K = new Float64Array(nd * nd), rhs = new Float64Array(nd), y = new Float64Array(nd), a = new Float64Array(nu), state = new Int8Array(nu);
     for (let it = 0; it < 16; it++) {
       K.fill(0);

@@ -263,6 +263,19 @@ and can start in parallel once M1's interface (loads per level, highlights) is f
 
 ---
 
+### M1 status (2026-12-06): done
+
+Built as planned, with three changes found while testing:
+- **Per-level muscle balance.** With the model's couplings folded, muscles only balanced the sum of the five lumbar levels'
+  moments, so up to 12 N m at L5/S1 was carried by the kinematic constraint and compression was under-counted.
+  The engine now keeps the coupled motion but asks muscles to balance each level (`FullBodyEngine.unfold`); the
+  abdomen's coupled rotation is treated as locked (`lockDeps`).
+- **Lumbar residual allowance 1 N m** (was 5): with 5 the sharing preferred leaving moment unbalanced.
+- **Reserve extensor.** The model's back extensors reach about 130-150 N m; past capacity the rest is carried by a
+  reserve 5 cm behind the disc (10 cm in front for flexion), shown in the UI with its added compression.
+Also fixed: MuJoCo's cached subtree masses were not updated when segment masses were scaled to the person, which
+shifted the centre of mass (and the foot share) on the full-body page.
+
 ## 7. Risks
 
 | Risk | Mitigation |

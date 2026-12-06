@@ -42,3 +42,6 @@ live/samples/
 
 # spike: full-body model (MuscleMimic MyoFullBody)
 vendor_fullbody/
+
+# spine: bundled Node test runners
+web/scripts/spine/.*.mjs

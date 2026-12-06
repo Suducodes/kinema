@@ -57,7 +57,16 @@ Loading: the model files are shipped as one `pack.bin` (gzip; STL meshes stored 
 
 ## Spine (spine.html, in development)
 
-Shell for KINEMA Spine: live lower-back disc load from one camera. Plan and milestones in `docs/SPINE_ARCHITECTURE.md`. The page currently reuses the full-body twin and shows no disc-load numbers yet.
+KINEMA Spine: live lower-back disc load from one camera (plan: `docs/SPINE_ARCHITECTURE.md`). M1, the disc-load engine, is in:
+
+- **Loads at L5/S1 and L4/L5**: compression and shear in the upper vertebra's frame. Net load of everything above the level from MuJoCo (`cfrc_int`: gravity, motion, held load; top-down, so foot forces do not enter) + the force of each muscle whose path crosses the level (162 at L5/S1) + passive tissue tension.
+- **Muscles balance each lumbar level** (the couplings fix how the levels move together, not who carries the load), with a 1 N m allowance; if the model's back muscles are at capacity, the rest goes to a shown reserve extensor 5 cm behind the disc.
+- **Lumbopelvic prior**: the camera sees trunk lean, not the lumbar curve; the split follows Esola et al. 1996 (Spine 21:71-78; 41.6 deg lumbar of a 111 deg forward bend, phase ratios 1.9/0.9/0.4).
+- **Passive tissue**: Watt et al. 2022 (Med Biol Eng Comput 60:2133-2157) flexion stiffness quartiles 0.34/0.65/1.28/2.36 N m/deg, as a tension 5 cm behind the disc.
+- **Held load**: entered by the user, a point mass at the palms.
+- V1 self-tests (Spine tab, or `npm run spine-test` in `web/`): net force and moment vs explicit sums (exact), the held load's moment (exact), foot-share invariance (exact), net force vs mass x centre-of-mass acceleration while moving (0.000%), muscle + passive balance at L5/S1 (within 1 N m), 0.03 ms per frame.
+  Example values: standing 374 N (0.54 BW); stoop (pelvis 35 deg, lumbar 15 deg) 2,003 N; the same holding 10 kg 2,657 N.
+- Not yet: ranges (M2), bracing, intra-abdominal pressure, backrest support, neck. Central estimates only.
 
 ## Pilot measurement mode (knee-angle validation)
 
