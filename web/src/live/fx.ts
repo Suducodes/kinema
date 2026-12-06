@@ -138,6 +138,7 @@ class Arc {
 
 export class Fx {
   flags: FxFlags = { ...FX_DEFAULT };
+  suppress = false;
   private readonly holo = new THREE.Group();
   private readonly caps: { mesh: THREE.Mesh; len: number; key: string }[] = [];
   private readonly dots: THREE.Points;
@@ -187,10 +188,10 @@ export class Fx {
   }
 
   private setVisible(all: boolean) {
-    const f = this.flags;
-    this.holo.visible = all || f.holo; this.dots.visible = all || f.load; this.arcGroup.visible = all || f.arcs;
-    this.trailGroup.visible = all || f.trails; this.prints.R.visible = this.prints.L.visible = all || f.pressure;
-    this.labelRoot.hidden = !f.arcs;
+    const f = this.flags, q = !this.suppress;   // suppressed: the cut-open view draws only the anatomy
+    this.holo.visible = q && (all || f.holo); this.dots.visible = q && (all || f.load); this.arcGroup.visible = q && (all || f.arcs);
+    this.trailGroup.visible = q && (all || f.trails); this.prints.R.visible = this.prints.L.visible = q && (all || f.pressure);
+    this.labelRoot.hidden = !f.arcs || this.suppress;
   }
 
   warm() { this.setVisible(true); }

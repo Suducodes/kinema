@@ -10,6 +10,7 @@ import { Coach, type Mode } from './coach';
 import { Demo, type DemoMove } from './demo';
 import { Tracker, type Facing, type Tracked } from './pose';
 import { Strip } from './strip';
+import { createCutaway } from './cutaway';
 import { LandmarkSmoother } from './filters';
 import { FX_DEFAULT, type FxFlags } from './fx';
 import type { SegPose } from './body';
@@ -275,6 +276,24 @@ async function main() {
   radios.view = (v) => goView(v);
   stage.controls.addEventListener('start', () => { cam.k = 1; userMoved = true; });
   stage.onResize = () => { if (!userMoved) goView(view, true); };
+
+  // cut-open knee: a sagittal slice, camera locked on the knee, labelled; follows the smoothed twin
+  const cutaway = createCutaway({
+    scene, stage, host: $('stage-wrap'),
+    angle: () => body.angles.R.knee_flex,
+    quality: () => (source === 'camera' ? Math.min(quality, feet < 0.5 ? 0.5 : 1) : null),
+  });
+  const setCut = async (on: boolean) => {
+    const got = await cutaway.set(on);
+    if (on && !got) { toast('The anatomy is still loading. Try again in a moment.'); return; }
+    userMoved = got; cam.k = 1;
+    if (!got) goView(view, true);
+    document.body.classList.toggle('cutaway', got);
+    $('btn-cut').setAttribute('aria-pressed', String(got));
+    mark('cut', String(got));
+  };
+  $('btn-cut').onclick = () => void setCut(!cutaway.active);
+  (window as unknown as { __cut?: unknown }).__cut = { set: setCut, get active() { return cutaway.active; } };
 
   // skeleton only
   const setFocus = (on: boolean) => { document.body.classList.toggle('focus', on); $('data').classList.remove('open'); };
@@ -599,7 +618,8 @@ async function main() {
       const el = stage.renderer.domElement;
       scene.fitMirror(fit, video.videoWidth, video.videoHeight, el.clientWidth / Math.max(el.clientHeight, 1), body.pts.com.x);
     }
-    if (fx.arcs) placeLabels();
+    if (fx.arcs && !cutaway.active) placeLabels();
+    cutaway.update(dt);
     if (cam.k < 1 && !replay) {
       cam.k = Math.min(1, cam.k + dt / 1.1);
       const e = cam.k < 0.5 ? 4 * cam.k ** 3 : 1 - (-2 * cam.k + 2) ** 3 / 2;

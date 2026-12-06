@@ -463,6 +463,46 @@ for (const dsc of TWIN === 'full' ? ex.discs : []) {
   discOut.push({ name: lvl, lower: bodyIx.get(lo)!, upper: bodyIx.get(up)!, pos, idx: Array.from(g.idx), nrm: Array.from(normalsOf(pos, g.idx, 0, pos.length / 3)), al: h.map((x) => (x - hmin) / (hmax - hmin || 1)) });
 }
 
+// ---- knee cutaway parts (blender/anatomy/knee_build.py): fitted like the muscles, skinned to femur / patella / tibia ----
+const KNEE_CLS = ['bone', 'cartilage', 'ligament', 'tendon', 'meniscus', 'fat', 'artery', 'vein', 'nerve'];
+let kneeOut: { pos: number[]; nrm: number[]; sb: number[]; sw: number[]; cls: number[]; idx: number[]; ranges: number[]; parts: { name: string; cls: string }[]; anchors: Record<string, V3> } | null = null;
+if (TWIN === 'live' && existsSync(`${SRC}/knee_parts.json`)) {
+  const kj = JSON.parse(readFileSync(`${SRC}/knee_parts.json`, 'utf8')) as { zj: number; parts: { name: string; cls: string; off: number; nv: number; ni: number }[] };
+  const kb = readFileSync(`${SRC}/knee_parts.bin`);
+  const F = bodyIx.get('femur_R')!, T = bodyIx.get('tibia_R')!, P = bodyIx.get('patella_R')!;
+  const K = { pos: [] as number[], nrm: [] as number[], sb: [] as number[], sw: [] as number[], cls: [] as number[], idx: [] as number[], ranges: [] as number[], parts: [] as { name: string; cls: string }[], anchors: {} as Record<string, V3> };
+  const ramp = (z: number, z0: number, z1: number) => { const t = Math.min(Math.max((z - z0) / (z1 - z0 || 1), 0), 1); return t * t * (3 - 2 * t); };   // 0 at z0 .. 1 at z1
+  for (const e of kj.parts) {
+    // knee_parts.bin: per part float32 positions, then uint32 indices (offsets in bytes)
+    const g = { pos: new Float32Array(kb.buffer.slice(kb.byteOffset + e.off, kb.byteOffset + e.off + e.nv * 12)), idx: new Uint32Array(kb.buffer.slice(kb.byteOffset + e.off + e.nv * 12, kb.byteOffset + e.off + e.nv * 12 + e.ni * 4)) };
+    const nv = e.nv, v0 = K.pos.length / 3, zs: number[] = []; for (let v = 0; v < nv; v++) zs.push(g.pos[3 * v + 2]);
+    let zmin = Math.min(...zs), zmax = Math.max(...zs);
+    const nm = e.name, own = (b: number) => [b, b, b, b];
+    for (let v = 0; v < nv; v++) {
+      const w = warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]); K.pos.push(w[0], w[1], w[2]); K.cls.push(KNEE_CLS.indexOf(e.cls));
+      const z = g.pos[3 * v + 2]; let ids = own(F), ws = [1, 0, 0, 0];
+      const two = (a: number, b: number, t: number) => { ids = [a, b, a, a]; ws = [1 - t, t, 0, 0]; };   // t = share of b
+      if (/^Femur|^Femoral cartilage/.test(nm)) two(F, F, 0);
+      else if (/^(Tibia|Fibula|Tibial cartilage)/.test(nm)) two(T, T, 0);
+      else if (/^Patella|^Patellar cartilage/.test(nm)) two(P, P, 0);
+      else if (/meniscus/i.test(nm)) two(T, F, 0.15);
+      else if (/meniscotibial|Transverse ligament/i.test(nm)) two(T, T, 0);
+      else if (/Patellar ligament/.test(nm)) two(P, T, ramp(z, zmax, zmin));          // patella above, tibia below
+      else if (/Quadriceps tendon/.test(nm)) two(F, P, ramp(z, zmax, zmin));           // femur (muscle) above, patella below
+      else if (/fat/i.test(nm)) two(P, T, ramp(z, zmax, zmin));
+      else if (e.cls === 'ligament') two(F, T, ramp(z, zmax, zmin));
+      else two(F, T, ramp(z, kj.zj + 0.03, kj.zj - 0.03));                              // vessels and nerves: thigh above, leg below
+      for (let k = 0; k < 4; k++) { K.sb.push(ids[k]); K.sw.push(ws[k]); }
+    }
+    for (let i = 0; i < e.ni; i++) K.idx.push(g.idx[i]);
+    const N = normalsOf(K.pos, g.idx, v0, nv); for (let i = 0; i < N.length; i++) K.nrm.push(N[i]);
+    K.ranges.push(v0, nv, K.idx.length - e.ni, e.ni); K.parts.push({ name: nm, cls: e.cls });
+    const c: V3 = [0, 0, 0]; for (let v = 0; v < nv; v++) for (let a2 = 0; a2 < 3; a2++) c[a2] += K.pos[3 * (v0 + v) + a2] / nv; K.anchors[nm] = c;
+  }
+  kneeOut = K;
+  console.log('knee parts', K.parts.length, 'verts', K.pos.length / 3, 'tris', K.idx.length / 3);
+}
+
 // neutral path samples for the runtime (path displacement against the blended bone motion)
 const pathBlock = { P: new Float32Array(md.acts.length * NS * 3), ba: new Uint8Array(md.acts.length * NS), bb: new Uint8Array(md.acts.length * NS), al: new Float32Array(md.acts.length * NS), L: new Float32Array(md.acts.length) };
 samples.forEach((s, k) => { pathBlock.P.set(s.P, k * NS * 3); pathBlock.ba.set(s.ba, k * NS); pathBlock.bb.set(s.bb, k * NS); pathBlock.al.set(s.al, k * NS); pathBlock.L[k] = s.L; });
@@ -520,5 +560,11 @@ lods.forEach((D, L) => {
     source: 'Z-Anatomy (CC BY-SA 4.0), models from BodyParts3D (DBCLS, CC BY-SA 2.1 JP); fitted to MyoFullBody by KINEMA',
   });
   sizes.push(`shared: ${boneOut.length} bones, ${discOut.length} discs, ${(size / 1e6).toFixed(2)} MB`);
+}
+if (kneeOut) {
+  const w = new Writer();
+  w.add('pos', q16(kneeOut.pos)); w.add('nrm', s8(kneeOut.nrm)); w.add('sb', Uint8Array.from(kneeOut.sb)); w.add('sw', Uint8Array.from(kneeOut.sw, (v) => Math.round(v * 255)));
+  w.add('cls', Uint8Array.from(kneeOut.cls)); w.add('idx', Uint16Array.from(kneeOut.idx)); w.add('ranges', Uint32Array.from(kneeOut.ranges));
+  sizes.push(`knee: ${kneeOut.parts.length} parts, ${kneeOut.pos.length / 3} verts, ${kneeOut.idx.length / 3} tris, ${(w.write(`${OUT}/knee.bin`, { box: BOX, parts: kneeOut.parts, classes: KNEE_CLS, anchors: kneeOut.anchors, source: 'Z-Anatomy (CC BY-SA 4.0) refined, plus procedural cartilage, vessels, nerves and tendons made by KINEMA (schematic)' }) / 1e6).toFixed(2)} MB`);
 }
 console.log(sizes.join('\n'));

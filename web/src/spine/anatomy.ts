@@ -73,6 +73,31 @@ async function fetchBin(url: string) {
   return { head, get };
 }
 
+/** Shared by every material in the cut-open view: the slice plane (normal points to the discarded, lateral side), the window sphere and the medial bound. */
+const CUT_FRAG = /* glsl */`
+  uniform float uCutOn; uniform vec3 uCutPt; uniform vec3 uCutN; uniform vec3 uCutC; uniform vec2 uCutR; uniform vec3 uCutPt2; uniform vec3 uCutN2; uniform vec3 uCutW; varying vec3 vCutP;
+  /* the slice is two planes, thigh side (femur) and shank side (tibia), blended across the joint so it bends with the knee */
+  bool cutAway(vec3 p) {
+    if (uCutOn < 0.5) return false;
+    float sF = smoothstep(-0.025, 0.025, dot(p - uCutC, uCutW));
+    float d = mix(dot(p - uCutPt, uCutN), dot(p - uCutPt2, uCutN2), sF);
+    return d > 0.0 || d < -uCutR.y || length(p - uCutC) > uCutR.x;
+  }
+  float hash3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float vnoise(vec3 x) {
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  /* the cut face of a muscle: dark red with fine fibre bundles and pale connective lines */
+  vec3 muscleCap(vec3 p, float u) {
+    float n = vnoise(p * 700.0), m = vnoise(p * 170.0 + 3.0);
+    vec3 c = mix(vec3(0.30, 0.025, 0.03), vec3(0.55, 0.075, 0.07), 0.3 + 0.7 * n);
+    float line = smoothstep(0.70, 0.76, m);
+    return mix(c, vec3(0.72, 0.42, 0.34), 0.28 * line);
+  }
+`;
+
 export class AnatomyView {
   readonly group = new THREE.Group();
   look: AnatomyLook = 'muscles';
@@ -103,6 +128,12 @@ export class AnatomyView {
 
   /** The names of the bodies whose bones are drawn here (hide the model's own there). */
   boneBodyNames = new Set<string>();
+  private bodyNames: string[] = [];
+  /** Cut-open view of one joint: a sagittal slice through the knee, the lateral half and the far leg cut away. All in group-local space. */
+  private cut = { uCutOn: { value: 0 }, uCutPt: { value: new THREE.Vector3() }, uCutN: { value: new THREE.Vector3(-1, 0, 0) }, uCutC: { value: new THREE.Vector3() }, uCutPt2: { value: new THREE.Vector3() }, uCutN2: { value: new THREE.Vector3(-1, 0, 0) }, uCutW: { value: new THREE.Vector3(0, 1, 0) }, uCutR: { value: new THREE.Vector2(0.16, 0.075) } };
+  cutaway = false;
+  private knee: THREE.Mesh | null = null;
+  private kneeAnchors: Record<string, [number, number, number]> = {};
   private lenScale0 = 1;
   private worldM = new Float32Array(0);
   private uTime = { value: 0 }; private uFire = { value: 0 };
@@ -117,7 +148,7 @@ export class AnatomyView {
     const [sh, ml] = await Promise.all([fetchBin(`${base}${dir}/shared.bin`), fetchBin(`${base}${dir}/muscles_lod${lod}.bin`)]);
     const H = sh.head as Header & { ns: number; nbody: number; nu: number; acts: string[]; box: { lo: number[]; size: number[] }; discs: string[]; muscles: { name: string; acts: string[] }[]; bodyNames: string[]; boneBodies: string[]; scaleK?: number };
     this.ns = H.ns; this.nbody = H.nbody; this.nu = H.nu; this.muscleInfo = H.muscles;
-    this.boneBodyNames = new Set(H.boneBodies); this.lenScale0 = H.scaleK ?? 1;
+    this.bodyNames = H.bodyNames; this.boneBodyNames = new Set(H.boneBodies); this.lenScale0 = H.scaleK ?? 1;
     if (this.nu !== this.src.names.length) throw new Error('anatomy: actuator count does not match the model');
     // actuator order must match: check names
     for (let i = 0; i < this.nu; i++) if (H.acts[i] !== this.src.names[i]) throw new Error(`anatomy: actuator ${i} is ${H.acts[i]}, model has ${this.src.names[i]}`);
@@ -173,13 +204,13 @@ export class AnatomyView {
     const uniforms = this.uniforms = {
       uBody: { value: this.bodyTex }, uPath: { value: this.pathTex }, uNS: { value: this.ns },
       uBoxLo: { value: new THREE.Vector3(...box.lo) }, uBoxSize: { value: new THREE.Vector3(...box.size) },
-      uXray: { value: 0 }, uHi: { value: -1 }, uTime: this.uTime, uFire: this.uFire,
+      uXray: { value: 0 }, uHi: { value: -1 }, uTime: this.uTime, uFire: this.uFire, ...this.cut,
     };
     const SKIN = /* glsl */`
       uniform highp sampler2D uBody; uniform highp sampler2D uPath; uniform float uNS; uniform vec3 uBoxLo; uniform vec3 uBoxSize; uniform float uHi;
       attribute vec2 aK; attribute vec2 aU; attribute float aW; attribute vec4 aB; attribute float aM;
       ${skin4 ? 'attribute vec4 aS; attribute vec4 aSW;' : ''}
-      varying float vAct; varying float vU; varying float vMapped; varying float vHi;
+      varying float vAct; varying float vU; varying float vMapped; varying float vHi; varying vec3 vCutP;
       mat4 bodyMat(float b) {
         int i = int(b + 0.5);
         vec4 r0 = texelFetch(uBody, ivec2(0, i), 0), r1 = texelFetch(uBody, ivec2(1, i), 0), r2 = texelFetch(uBody, ivec2(2, i), 0);
@@ -204,7 +235,8 @@ export class AnatomyView {
         vec3 c = w1 * P1 + w2 * P2;
         transformed = c + (transformed - c) * (w1 * b1 + w2 * b2);
         vMapped = aB.w > 0.5 ? 0.0 : 1.0; vAct = (w1 * a1 + w2 * a2) * vMapped;
-      }`;
+      }
+      vCutP = transformed;`;
     const NORMAL = /* glsl */`
       ${skin4 ? 'mat4 MbN = (bodyMat(aS.x) * aSW.x + bodyMat(aS.y) * aSW.y + bodyMat(aS.z) * aSW.z + bodyMat(aS.w) * aSW.w) / max(aSW.x + aSW.y + aSW.z + aSW.w, 1e-4);' : 'float alN = aB.z / 255.0; mat4 MbN = bodyMat(aB.x) * (1.0 - alN) + bodyMat(aB.y) * alN;'}
       vec3 objectNormal = normalize(mat3(MbN) * normal);
@@ -217,13 +249,15 @@ export class AnatomyView {
       Object.assign(s.uniforms, uniforms);
       s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>\n${SKIN}`)
         .replace('#include <beginnormal_vertex>', NORMAL).replace('#include <begin_vertex>', BEGIN);
-      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying float vAct; varying float vU; varying float vMapped; varying float vHi; uniform float uTime; uniform float uFire;\n${HEAT}`)
+      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying float vAct; varying float vU; varying float vMapped; varying float vHi; uniform float uTime; uniform float uFire;\n${HEAT}\n${CUT_FRAG}`)
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n if (cutAway(vCutP)) discard;`)
         .replace('#include <color_fragment>', `#include <color_fragment>
           float w = clamp(vAct / 0.45, 0.0, 1.0);
           float fibre = 0.9 + 0.1 * sin(vU * 260.0);
           vec3 rest = mix(vec3(0.55, 0.42, 0.40), vec3(0.42, 0.11, 0.09), vMapped);
           diffuseColor.rgb = mix(rest, vec3(0.95, 0.26, 0.12), w * vMapped) * fibre;
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.55, 1.0, 0.8), 0.55 * vHi);`)
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.55, 1.0, 0.8), 0.55 * vHi);
+          if (uCutOn > 0.5 && !gl_FrontFacing) diffuseColor.rgb = muscleCap(vCutP, vU);`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
           float band = pow(0.5 + 0.5 * sin((vU * 3.0 - uTime * (0.8 + 3.5 * w)) * 6.2832), 14.0);
           totalEmissiveRadiance += vec3(0.95, 0.26, 0.1) * 0.45 * w * w * vMapped + vec3(0.2, 0.9, 0.6) * 0.5 * vHi + vec3(1.0, 0.42, 0.14) * uFire * w * band * vMapped * 0.9;`);
@@ -288,6 +322,115 @@ export class AnatomyView {
     this.spineMat.emissiveIntensity = l === 'xray' ? 0.35 : 0;
     // in x-ray the discs draw over the bones so the loaded ones read at a glance
     for (const d of this.discs) { const m = d.mesh.material as THREE.MeshPhysicalMaterial; m.depthTest = l !== 'xray'; m.transparent = l === 'xray'; m.opacity = l === 'xray' ? 0.92 : 1; d.mesh.renderOrder = l === 'xray' ? 5 : 0; m.needsUpdate = true; }
+    if (this.cutaway) {   // the cut-open view draws its own, finer bones and joint parts
+      this.muscles.visible = true; this.muscles.material = this.mat; this.muscles.renderOrder = 0;
+      for (const b of this.bones) b.mesh.visible = false;
+      for (const d of this.discs) d.mesh.visible = false;
+    } else { for (const b of this.bones) b.mesh.visible = true; for (const d of this.discs) d.mesh.visible = true; }
+  }
+
+  // ---- cut-open joint view (knee) ----
+
+  /** A point given in a body's neutral frame, where the body is now (group-local). */
+  private bodyPoint(name: string, p: ArrayLike<number>, out = new THREE.Vector3()) {
+    const b = this.bodyNames.indexOf(name); if (b < 0) return out.set(p[0], p[1], p[2]);
+    const o = 12 * b, M = this.bodyM;
+    return out.set(M[o] * p[0] + M[o + 1] * p[1] + M[o + 2] * p[2] + M[o + 3], M[o + 4] * p[0] + M[o + 5] * p[1] + M[o + 6] * p[2] + M[o + 7], M[o + 8] * p[0] + M[o + 9] * p[1] + M[o + 10] * p[2] + M[o + 11]);
+  }
+  private bodyDir(name: string, d: ArrayLike<number>, out = new THREE.Vector3()) {
+    const b = this.bodyNames.indexOf(name); if (b < 0) return out.set(d[0], d[1], d[2]);
+    const o = 12 * b, M = this.bodyM;
+    return out.set(M[o] * d[0] + M[o + 1] * d[1] + M[o + 2] * d[2], M[o + 4] * d[0] + M[o + 5] * d[1] + M[o + 6] * d[2], M[o + 8] * d[0] + M[o + 9] * d[1] + M[o + 10] * d[2]).normalize();
+  }
+  /** Where a knee part (by its name) is now, for labels; null when the knee assets are not loaded. */
+  kneePoint(part: string, out = new THREE.Vector3()): THREE.Vector3 | null {
+    const a = this.kneeAnchors[part]; if (!a) return null;
+    const body = /^(Femur|Femoral|Quadriceps|Popliteal)/.test(part) ? 'femur_R' : /^Patella/.test(part) ? 'patella_R' : 'tibia_R';
+    return this.bodyPoint(body, a, out);
+  }
+  get kneeLoaded() { return !!this.knee; }
+  /** Unit normal of the cut plane, pointing to the lateral (removed) side. */
+  cutNormal(out: THREE.Vector3) { return out.copy(this.cut.uCutN.value); }
+
+  /** Fetch the knee parts (bone, cartilage, menisci, ligaments, fat pad, tendons, vessels, nerves) and skin them to femur / patella / tibia. */
+  async loadKnee(base: string, dir = 'anatomy/live') {
+    const kb = await fetchBin(`${base}${dir}/knee.bin`);
+    const H = kb.head as unknown as { box: { lo: number[]; size: number[] }; anchors: Record<string, [number, number, number]> };
+    this.kneeAnchors = H.anchors;
+    const pos = kb.get<Uint16Array>('pos'), nrm = kb.get<Int8Array>('nrm'), sb = kb.get<Uint8Array>('sb'), sw = kb.get<Uint8Array>('sw'), cls = kb.get<Uint8Array>('cls'), li = kb.get<Uint16Array>('idx'), r = kb.get<Uint32Array>('ranges');
+    const idx = new Uint32Array(li.length);
+    for (let p = 0; p < r.length / 4; p++) { const v0 = r[4 * p], i0 = r[4 * p + 2], ni = r[4 * p + 3]; for (let i = 0; i < ni; i++) idx[i0 + i] = li[i0 + i] + v0; }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3, true));
+    g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3, true));
+    g.setAttribute('aS', new THREE.BufferAttribute(sb, 4, false));
+    g.setAttribute('aSW', new THREE.BufferAttribute(sw, 4, true));
+    g.setAttribute('aC', new THREE.BufferAttribute(cls, 1, false));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const u = { uBody: { value: this.bodyTex }, uKBoxLo: { value: new THREE.Vector3(...H.box.lo) }, uKBoxSize: { value: new THREE.Vector3(...H.box.size) }, ...this.cut };
+    const mat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.5, side: THREE.DoubleSide });
+    mat.onBeforeCompile = (s) => {
+      Object.assign(s.uniforms, u);
+      const MB = 'mat4 Mb = (bodyMat(aS.x) * aSW.x + bodyMat(aS.y) * aSW.y + bodyMat(aS.z) * aSW.z + bodyMat(aS.w) * aSW.w) / max(aSW.x + aSW.y + aSW.z + aSW.w, 1e-4);';
+      s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>
+        uniform highp sampler2D uBody; uniform vec3 uKBoxLo; uniform vec3 uKBoxSize; attribute vec4 aS; attribute vec4 aSW; attribute float aC; varying float vC; varying vec3 vCutP;
+        mat4 bodyMat(float b) {
+          int i = int(b + 0.5);
+          vec4 r0 = texelFetch(uBody, ivec2(0, i), 0), r1 = texelFetch(uBody, ivec2(1, i), 0), r2 = texelFetch(uBody, ivec2(2, i), 0);
+          return mat4(r0.x, r1.x, r2.x, 0.0, r0.y, r1.y, r2.y, 0.0, r0.z, r1.z, r2.z, 0.0, r0.w, r1.w, r2.w, 1.0);
+        }`)
+        .replace('#include <beginnormal_vertex>', `${MB} vec3 objectNormal = normalize(mat3(Mb) * normal);`)
+        .replace('#include <begin_vertex>', `vec3 transformed = (Mb * vec4(uKBoxLo + position * uKBoxSize, 1.0)).xyz; vC = aC; vCutP = transformed;`)
+        // the joint parts sit inside the muscle meshes' own volume: pull them ~3 cm toward the camera in depth only, so the exposed cut shows them, not the muscle surface hugging them
+        .replace('#include <project_vertex>', `#include <project_vertex>\n gl_Position.z -= 0.003 / gl_Position.w;`);
+      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying float vC;\n${CUT_FRAG}`)
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n if (cutAway(vCutP)) discard;`)
+        .replace('#include <color_fragment>', `#include <color_fragment>
+          int kc = int(vC + 0.5);
+          bool back = uCutOn > 0.5 && !gl_FrontFacing;
+          float nz = vnoise(vCutP * 360.0), nz2 = vnoise(vCutP * 90.0);
+          vec3 col;
+          if (kc == 0) col = back ? mix(vec3(0.90, 0.84, 0.70), vec3(0.99, 0.96, 0.88), 0.35 + 0.65 * nz) * (1.0 - 0.18 * smoothstep(0.55, 0.8, nz2)) : vec3(0.90, 0.85, 0.72);              // bone: cut face is cancellous
+          else if (kc == 1) col = vec3(0.70, 0.86, 0.92);                                                                                         // articular cartilage, glassy blue-white
+          else if (kc == 2) col = vec3(0.88, 0.80, 0.55) * (0.9 + 0.1 * nz2);                                                                     // ligament
+          else if (kc == 3) col = vec3(0.93, 0.90, 0.80);                                                                                         // tendon
+          else if (kc == 4) col = vec3(0.86, 0.78, 0.64);                                                                                         // meniscus
+          else if (kc == 5) col = back ? vec3(0.95, 0.74, 0.26) : vec3(0.97, 0.80, 0.34) * (0.92 + 0.08 * nz2);                                  // fat pad
+          else if (kc == 6) col = vec3(0.78, 0.05, 0.06);                                                                                         // artery
+          else if (kc == 7) col = vec3(0.20, 0.27, 0.62);                                                                                         // vein
+          else col = vec3(0.96, 0.82, 0.18);                                                                                                      // nerve
+          diffuseColor.rgb = col;`)
+        .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+          roughnessFactor = kc == 1 ? 0.18 : kc == 4 ? 0.34 : kc == 6 || kc == 7 ? 0.28 : kc == 5 ? 0.5 : 0.46;`);
+    };
+    this.knee = new THREE.Mesh(g, mat);
+    this.knee.frustumCulled = false; this.knee.visible = this.cutaway;
+    this.group.add(this.knee);
+  }
+
+  /** Switch the cut-open knee view on or off (needs `loadKnee` first). */
+  setCutaway(on: boolean) {
+    if (on && !this.knee) return;
+    this.cutaway = on; this.cut.uCutOn.value = on ? 1 : 0;
+    this.mat.side = on ? THREE.DoubleSide : THREE.FrontSide; this.mat.needsUpdate = true;
+    if (this.knee) this.knee.visible = on;
+    this.setLook(this.look);
+    if (on) this.updateCut();
+  }
+
+  /** The slice follows the tibia: through the knee's middle, normal along the tibia's lateral axis. */
+  private updateCut() {
+    const c = this.kneeAnchors['Tibial cartilage'], a = this.kneeAnchors['Anterior cruciate ligament']; if (!c || !a) return;
+    this.bodyPoint('tibia_R', a, this.cut.uCutPt.value);
+    this.bodyPoint('tibia_R', c, this.cut.uCutC.value);
+    this.bodyDir('tibia_R', [-1, 0, 0], this.cut.uCutN.value);
+    this.bodyPoint('femur_R', a, this.cut.uCutPt2.value);
+    this.bodyDir('femur_R', [-1, 0, 0], this.cut.uCutN2.value);
+    // thigh side of the joint: along (hip direction - ankle direction); standing, that is straight up
+    this.bodyDir('femur_R', [0, 1, 0], this.cut.uCutW.value);
+    const dT = this.bodyDir('tibia_R', [0, -1, 0], new THREE.Vector3());
+    this.cut.uCutW.value.sub(dT);
+    if (this.cut.uCutW.value.lengthSq() < 1e-6) this.cut.uCutW.value.set(0, 1, 0); else this.cut.uCutW.value.normalize();
   }
 
   /** Highlight one muscle (index into muscleInfo) or none (-1). */
@@ -318,6 +461,7 @@ export class AnatomyView {
     }
     bt.set(M);
     this.bodyTex.needsUpdate = true;
+    if (this.cutaway) this.updateCut();
     // tendon paths, resampled like the build, and their displacement from the blended bone motion
     const pt = this.pathData, NS = this.ns, path = this.path, cum = this.cum, ls = this.src.scale() / this.lenScale0;
     for (let k = 0; k < this.nu; k++) {

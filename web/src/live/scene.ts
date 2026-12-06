@@ -187,6 +187,8 @@ class Arrow {
   }
 }
 
+const CUT_BG = new THREE.Color(0.012, 0.014, 0.017);
+
 export class LiveScene {
   readonly root = new THREE.Group();
   readonly muscles: Muscle[] = [];
@@ -205,6 +207,9 @@ export class LiveScene {
   /** Z-Anatomy muscles, bones and skull driven by the twin's own muscle routes; the tube muscles stand in until it loads. */
   anatomy: AnatomyView | null = null;
   private anatAct = new Float32Array(0);
+  private base = '';
+  /** Cut-open knee view: a sagittal slice through the right knee on a dark studio background. */
+  cutaway = false;
   showDeep = false;
   firing = true;
   /** What is drawn: the reconstruction eased toward each new pose at display rate (tracking arrives at
@@ -260,6 +265,7 @@ export class LiveScene {
   /** Fetch the anatomy assets (`lod` 1 on phones) and switch the muscles and the main bones over to them. */
   async loadAnatomy(base: string, lod: 0 | 1) {
     const a = new AnatomyView(liveSource(this.twin.meta, () => this.shown.seg));
+    this.base = base;
     await a.load(base, lod, 'anatomy/live');
     this.anatomy = a;
     this.root.add(a.group);
@@ -284,10 +290,36 @@ export class LiveScene {
   }
 
   private applyVisibility() {
-    const an = !!this.anatomy?.ready;
+    const an = !!this.anatomy?.ready, cut = this.cutaway;
     for (const mu of this.muscles) mu.mesh.visible = !an && this.look !== 'bones' && (this.showDeep || !mu.deep);
-    for (const [name, m] of this.bones) m.visible = !(an && this.anatomy!.boneBodyNames.has(name));
+    for (const [name, m] of this.bones) m.visible = !cut && !(an && this.anatomy!.boneBodyNames.has(name));
+    this.com.visible = this.comLine.visible = this.comDot.visible = this.support.visible = !cut;
+    this.fx.suppress = cut;
   }
+
+  /** Switch the cut-open knee view on or off; loads the knee parts the first time. Resolves to whether it is on. */
+  async setCutaway(on: boolean): Promise<boolean> {
+    const a = this.anatomy;
+    if (on && !a?.ready) return false;
+    if (on && !a!.kneeLoaded) await a!.loadKnee(this.base);
+    this.cutaway = on;
+    a?.setCutaway(on);
+    this.floorMesh.visible = this.dome.visible = !on;
+    this.stage.scene.fog = on ? null : new THREE.FogExp2(this.bg.getHex(), 0.06);
+    this.stage.scene.background = on ? CUT_BG : this.bg;
+    this.applyVisibility();
+    return on;
+  }
+
+  /** Where the cut-open knee is (the tibial plateau, middle of the joint), and which way the lateral side faces. */
+  kneeFrame(centre: THREE.Vector3, lateral: THREE.Vector3): boolean {
+    const a = this.anatomy; if (!a?.kneeLoaded) return false;
+    const c = a.kneePoint('Tibial cartilage', centre); if (!c) return false;
+    a.cutNormal(lateral);
+    return true;
+  }
+  /** Current screen anchor of a knee part, null when absent. */
+  kneePart(name: string, out: THREE.Vector3) { return this.anatomy?.kneePoint(name, out) ?? null; }
 
   /** Make every material's shader exist up front (no stall when the look changes). */
   warm(stage: Stage) {
@@ -373,6 +405,7 @@ export class LiveScene {
       mu.colour(act, this.look);
     }
     for (const s of SIDES) this.arrows[s].set(phys.res[s].cop.clone().setY(0.003), showForces ? phys.res[s].grf : new THREE.Vector3(), 0.55 / phys.bodyWeight);
+    if (this.cutaway) for (const s of SIDES) this.arrows[s].group.visible = false;
     const c = this.comShown;
     this.com.position.copy(c);
     const lp = this.comLine.geometry.attributes.position as THREE.BufferAttribute;
@@ -384,7 +417,7 @@ export class LiveScene {
     corners.forEach((p, i) => sp.setXYZ(i, p.x, 0.004, p.z));
     sp.needsUpdate = true;
     this.support.visible = !this.video && (body.contact.R || body.contact.L);
-    this.comLine.visible = this.comDot.visible = !this.video;
+    this.comLine.visible = this.comDot.visible = !this.video && !this.cutaway;
     // contact shadows on the floor
     const feet = this.floor.uniforms.uFeet.value as THREE.Vector4[];
     (['R', 'L'] as Side[]).forEach((s, i) => {
