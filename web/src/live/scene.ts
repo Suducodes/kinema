@@ -5,6 +5,8 @@ import type { Twin } from './assets';
 import { SIDES, type Body, type SegPose, type Side } from './body';
 import type { Physics } from './physics';
 import { Fx, type FxFlags } from './fx';
+import { AnatomyView } from '../spine/anatomy';
+import { liveSource } from './anatomy';
 
 /**
  * The live lab: the twin's bones (OpenSim meshes) placed every frame, 88 muscles as anatomical bellies
@@ -200,6 +202,9 @@ export class LiveScene {
   private readonly dome: THREE.Object3D;
   private readonly bg = new THREE.Color(0.030, 0.035, 0.039);
   look: Look = 'muscles';
+  /** Z-Anatomy muscles, bones and skull driven by the twin's own muscle routes; the tube muscles stand in until it loads. */
+  anatomy: AnatomyView | null = null;
+  private anatAct = new Float32Array(0);
   showDeep = false;
   firing = true;
   /** What is drawn: the reconstruction eased toward each new pose at display rate (tracking arrives at
@@ -252,8 +257,20 @@ export class LiveScene {
     this.fx = new Fx(stage, twin, this.root, labels);
   }
 
+  /** Fetch the anatomy assets (`lod` 1 on phones) and switch the muscles and the main bones over to them. */
+  async loadAnatomy(base: string, lod: 0 | 1) {
+    const a = new AnatomyView(liveSource(this.twin.meta, () => this.shown.seg));
+    await a.load(base, lod, 'anatomy/live');
+    this.anatomy = a;
+    this.root.add(a.group);
+    this.anatAct = new Float32Array(this.twin.meta.muscles.names.length * SIDES.length);
+    a.setLook(this.look);
+    this.applyVisibility();
+  }
+
   setLook(look: Look) {
     this.look = look;
+    this.anatomy?.setLook(look);
     for (const m of this.bones.values()) m.material = look === 'xray' ? GLASS : BONE;
     this.applyVisibility();
     for (const mu of this.muscles) { mu.mat.sheenColor.setRGB(look === 'xray' ? 0 : 0.95, look === 'xray' ? 0 : 0.55, look === 'xray' ? 0 : 0.5); mu.mat.envMapIntensity = look === 'xray' ? 0.2 : 1; }
@@ -266,7 +283,11 @@ export class LiveScene {
     this.fx.flags = f;
   }
 
-  private applyVisibility() { for (const mu of this.muscles) mu.mesh.visible = this.look !== 'bones' && (this.showDeep || !mu.deep); }
+  private applyVisibility() {
+    const an = !!this.anatomy?.ready;
+    for (const mu of this.muscles) mu.mesh.visible = !an && this.look !== 'bones' && (this.showDeep || !mu.deep);
+    for (const [name, m] of this.bones) m.visible = !(an && this.anatomy!.boneBodyNames.has(name));
+  }
 
   /** Make every material's shader exist up front (no stall when the look changes). */
   warm(stage: Stage) {
@@ -337,6 +358,12 @@ export class LiveScene {
     }
     const J = this.fx.joints(seg, body.ref);
     const names = this.twin.meta.muscles.names;
+    if (this.anatomy?.ready) {
+      let o = 0;
+      for (const s of SIDES) { const a = phys.res[s].act; for (let k = 0; k < names.length; k++) this.anatAct[o++] = a[k]; }
+      this.anatomy.setFire(this.firing, this.time);
+      this.anatomy.update(this.anatAct);
+    }
     for (let i = 0; i < this.muscles.length; i++) {
       const mu = this.muscles[i], k = i % names.length;
       if (!mu.mesh.visible) continue;

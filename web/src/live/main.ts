@@ -694,6 +694,10 @@ async function main() {
 
   // ---------- start ----------
   scene.warm(stage);
+  // the anatomy (Z-Anatomy meshes on the twin's muscle routes) arrives after the page is usable; the tube muscles stand in
+  scene.loadAnatomy(base, matchMedia('(max-width: 900px), (pointer: coarse)').matches ? 1 : 0)
+    .then(() => { stage.renderer.compile(stage.scene, stage.camera); })
+    .catch((e) => console.error('anatomy', e));
   try { selfTest(); } catch (e) { console.error(e); }
   setLook('muscles');
   applyFx();

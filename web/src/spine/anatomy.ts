@@ -16,6 +16,44 @@ import type { FullBodyEngine } from '../fullbody/engine';
  * are drawn neutral: they carry no force in this model.
  */
 export type AnatomyLook = 'muscles' | 'xray' | 'bones';
+
+/**
+ * What the anatomy follows: the skeleton's bodies and the muscles' current paths. The full-body twin gives them from
+ * MuJoCo; the Motion Twin from its segment poses and muscle routes (web/src/live/anatomy.ts).
+ */
+export interface AnatomySource {
+  /** Actuator names in the build's order (checked against the assets). */
+  names: string[];
+  /** Called once with the build's body order. */
+  bind(bodyNames: string[]): void;
+  /** Every body's world transform, 3x4 row-major [R|p] (scale included), in the build's body order. */
+  bodies(out: Float32Array): void;
+  /** World polyline of actuator k into `out` (x, y, z, ...); returns the number of points. */
+  path(k: number, out: Float64Array): number;
+  /** Body size now (the twin's scale); path lengths are compared with the build's at its own scale. */
+  scale(): number;
+}
+
+/** The full-body twin: bodies and tendon paths straight from MuJoCo (model space, the page's group turns it upright). */
+export function fullBodySource(e: FullBodyEngine): AnatomySource {
+  const trn = e.m.actuator_trnid as Int32Array;
+  return {
+    names: e.actName.slice(),
+    bind() { /* MuJoCo's body order is the build's */ },
+    bodies(out) {
+      const xp = e.d.xpos as Float64Array, xm = e.d.xmat as Float64Array;
+      for (let b = 0; b < xp.length / 3; b++) for (let i = 0; i < 3; i++) { out[12 * b + 4 * i] = xm[9 * b + 3 * i]; out[12 * b + 4 * i + 1] = xm[9 * b + 3 * i + 1]; out[12 * b + 4 * i + 2] = xm[9 * b + 3 * i + 2]; out[12 * b + 4 * i + 3] = xp[3 * b + i]; }
+    },
+    path(k, out) {
+      const d = e.d, wa = d.ten_wrapadr as Int32Array, wn = d.ten_wrapnum as Int32Array, wo = d.wrap_obj as Int32Array, wx = d.wrap_xpos as Float64Array;
+      const t = trn[2 * k], a0 = wa[t], n = wn[t];
+      let np = 0;
+      for (let q = a0; q < a0 + n; q++) { if (wo[q] === -2) { if (np >= 2) break; continue; } if (np >= 64) break; out[3 * np] = wx[3 * q]; out[3 * np + 1] = wx[3 * q + 1]; out[3 * np + 2] = wx[3 * q + 2]; np++; }
+      return np;
+    },
+    scale: () => 1,
+  };
+}
 const NIOSH_AL = 3400, NIOSH_MPL = 6400;
 
 interface Header { arrays: Record<string, { off: number; len: number; type: string }>; [k: string]: unknown }
@@ -45,7 +83,6 @@ export class AnatomyView {
   private bodyM = new Float32Array(0);              // per body: current * neutral^-1, 3x4 row-major
   private bodyTex!: THREE.DataTexture; private pathTex!: THREE.DataTexture;
   private pathP0: Float32Array<ArrayBufferLike> = new Float32Array(0); private pathBa: Uint8Array<ArrayBufferLike> = new Uint8Array(0); private pathBb: Uint8Array<ArrayBufferLike> = new Uint8Array(0); private pathAl: Float32Array<ArrayBufferLike> = new Float32Array(0); private pathL: Float32Array<ArrayBufferLike> = new Float32Array(0);
-  private tendonOf = new Int32Array(0);
   private muscles!: THREE.Mesh; private mat!: THREE.MeshPhysicalMaterial; private glass!: THREE.ShaderMaterial;
   private bones: { mesh: THREE.Mesh; body: number }[] = [];
   private discs: { name: string; mesh: THREE.Mesh; lower: number; upper: number; p0: Float32Array; al: Float32Array }[] = [];
@@ -62,24 +99,39 @@ export class AnatomyView {
   muscleInfo: { name: string; acts: string[] }[] = [];
   stats = { verts: 0, tris: 0, bytes: 0, lod: 0 };
 
-  constructor(private readonly e: FullBodyEngine) {}
+  /** The names of the bodies whose bones are drawn here (hide the model's own there). */
+  boneBodyNames = new Set<string>();
+  private lenScale0 = 1;
+  private worldM = new Float32Array(0);
+  private uTime = { value: 0 }; private uFire = { value: 0 };
 
-  async load(base: string, lod: 0 | 1) {
-    const [sh, ml] = await Promise.all([fetchBin(`${base}anatomy/shared.bin`), fetchBin(`${base}anatomy/muscles_lod${lod}.bin`)]);
-    const H = sh.head as Header & { ns: number; nbody: number; nu: number; acts: string[]; box: { lo: number[]; size: number[] }; discs: string[]; muscles: { name: string; acts: string[] }[] };
+  constructor(private readonly src: AnatomySource) {}
+
+  /** Travelling light along the fibres, faster with activation (the Motion Twin's "firing"). */
+  setFire(on: boolean, t: number) { this.uFire.value = on ? 1 : 0; this.uTime.value = t; }
+
+  /** `dir`: the folder of the assets under `base` ('anatomy', or 'anatomy/live' for the Motion Twin). */
+  async load(base: string, lod: 0 | 1, dir = 'anatomy') {
+    const [sh, ml] = await Promise.all([fetchBin(`${base}${dir}/shared.bin`), fetchBin(`${base}${dir}/muscles_lod${lod}.bin`)]);
+    const H = sh.head as Header & { ns: number; nbody: number; nu: number; acts: string[]; box: { lo: number[]; size: number[] }; discs: string[]; muscles: { name: string; acts: string[] }[]; bodyNames: string[]; boneBodies: string[]; scaleK?: number };
     this.ns = H.ns; this.nbody = H.nbody; this.nu = H.nu; this.muscleInfo = H.muscles;
-    if (this.nu !== this.e.nu) throw new Error('anatomy: actuator count does not match the model');
+    this.boneBodyNames = new Set(H.boneBodies); this.lenScale0 = H.scaleK ?? 1;
+    if (this.nu !== this.src.names.length) throw new Error('anatomy: actuator count does not match the model');
     // actuator order must match: check names
-    for (let i = 0; i < this.nu; i++) if (H.acts[i] !== this.e.actName[i]) throw new Error(`anatomy: actuator ${i} is ${H.acts[i]}, model has ${this.e.actName[i]}`);
+    for (let i = 0; i < this.nu; i++) if (H.acts[i] !== this.src.names[i]) throw new Error(`anatomy: actuator ${i} is ${H.acts[i]}, model has ${this.src.names[i]}`);
+    this.src.bind(H.bodyNames);
+    this.worldM = new Float32Array(12 * this.nbody);
     this.pathP0 = sh.get<Float32Array>('pathP'); this.pathBa = sh.get<Uint8Array>('pathBa'); this.pathBb = sh.get<Uint8Array>('pathBb'); this.pathAl = sh.get<Float32Array>('pathAl'); this.pathL = sh.get<Float32Array>('pathL');
     const bn = sh.get<Float32Array>('bodyNeutral');
     this.bodyNeutralInv = new Float32Array(12 * this.nbody); this.bodyM = new Float32Array(12 * this.nbody);
     for (let b = 0; b < this.nbody; b++) {
       const p = bn.subarray(12 * b, 12 * b + 3), R = bn.subarray(12 * b + 3, 12 * b + 12), o = this.bodyNeutralInv.subarray(12 * b, 12 * b + 12);
-      // inverse of [R p]: [R^T, -R^T p]
-      for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) o[4 * i + j] = R[3 * j + i]; o[4 * i + 3] = -(R[i] * p[0] + R[3 + i] * p[1] + R[6 + i] * p[2]); }
+      // inverse of [R p] (R may carry a scale): [R^-1, -R^-1 p]
+      const c0 = R[4] * R[8] - R[5] * R[7], c1 = R[2] * R[7] - R[1] * R[8], c2 = R[1] * R[5] - R[2] * R[4];
+      const det = R[0] * c0 + R[3] * c1 + R[6] * c2 || 1;
+      const I = [c0, c1, c2, R[5] * R[6] - R[3] * R[8], R[0] * R[8] - R[2] * R[6], R[2] * R[3] - R[0] * R[5], R[3] * R[7] - R[4] * R[6], R[1] * R[6] - R[0] * R[7], R[0] * R[4] - R[1] * R[3]].map((v) => v / det);
+      for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) o[4 * i + j] = I[3 * i + j]; o[4 * i + 3] = -(I[3 * i] * p[0] + I[3 * i + 1] * p[1] + I[3 * i + 2] * p[2]); }
     }
-    this.tendonOf = new Int32Array(this.nu); const trn = this.e.m.actuator_trnid as Int32Array; for (let i = 0; i < this.nu; i++) this.tendonOf[i] = trn[2 * i];
     // textures
     this.bodyTex = new THREE.DataTexture(this.bodyData = new Float32Array(4 * 3 * this.nbody), 3, this.nbody, THREE.RGBAFormat, THREE.FloatType);
     this.pathTex = new THREE.DataTexture(this.pathData = new Float32Array(4 * 2 * this.ns * this.nu), 2 * this.ns, this.nu, THREE.RGBAFormat, THREE.FloatType);
@@ -115,7 +167,7 @@ export class AnatomyView {
     const uniforms = this.uniforms = {
       uBody: { value: this.bodyTex }, uPath: { value: this.pathTex }, uNS: { value: this.ns },
       uBoxLo: { value: new THREE.Vector3(...box.lo) }, uBoxSize: { value: new THREE.Vector3(...box.size) },
-      uXray: { value: 0 }, uHi: { value: -1 },
+      uXray: { value: 0 }, uHi: { value: -1 }, uTime: this.uTime, uFire: this.uFire,
     };
     const SKIN = /* glsl */`
       uniform highp sampler2D uBody; uniform highp sampler2D uPath; uniform float uNS; uniform vec3 uBoxLo; uniform vec3 uBoxSize; uniform float uHi;
@@ -160,7 +212,7 @@ export class AnatomyView {
       Object.assign(s.uniforms, uniforms);
       s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>\n${SKIN}`)
         .replace('#include <beginnormal_vertex>', NORMAL).replace('#include <begin_vertex>', BEGIN);
-      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying float vAct; varying float vU; varying float vMapped; varying float vHi;\n${HEAT}`)
+      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>\nvarying float vAct; varying float vU; varying float vMapped; varying float vHi; uniform float uTime; uniform float uFire;\n${HEAT}`)
         .replace('#include <color_fragment>', `#include <color_fragment>
           float w = clamp(vAct / 0.45, 0.0, 1.0);
           float fibre = 0.9 + 0.1 * sin(vU * 260.0);
@@ -168,7 +220,8 @@ export class AnatomyView {
           diffuseColor.rgb = mix(rest, vec3(0.95, 0.26, 0.12), w * vMapped) * fibre;
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.55, 1.0, 0.8), 0.55 * vHi);`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-          totalEmissiveRadiance += vec3(0.95, 0.26, 0.1) * 0.45 * w * w * vMapped + vec3(0.2, 0.9, 0.6) * 0.5 * vHi;`);
+          float band = pow(0.5 + 0.5 * sin((vU * 3.0 - uTime * (0.8 + 3.5 * w)) * 6.2832), 14.0);
+          totalEmissiveRadiance += vec3(0.95, 0.26, 0.1) * 0.45 * w * w * vMapped + vec3(0.2, 0.9, 0.6) * 0.5 * vHi + vec3(1.0, 0.42, 0.14) * uFire * w * band * vMapped * 0.9;`);
     };
     this.glass = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms,
@@ -249,28 +302,25 @@ export class AnatomyView {
   /** Per frame, after the engine step: body transforms, tendon paths, activations. */
   update(act: Float32Array) {
     if (!this.ready) return;
-    const d = this.e.d, xp = d.xpos as Float64Array, xm = d.xmat as Float64Array, M = this.bodyM, Ni = this.bodyNeutralInv;
-    const bt = this.bodyData;
+    const M = this.bodyM, Ni = this.bodyNeutralInv, W = this.worldM, bt = this.bodyData;
+    this.src.bodies(W);
     for (let b = 0; b < this.nbody; b++) {
-      const R = xm.subarray(9 * b, 9 * b + 9), p = xp.subarray(3 * b, 3 * b + 3), n = Ni.subarray(12 * b, 12 * b + 12), o = M.subarray(12 * b, 12 * b + 12);
+      const w = 12 * b;
       for (let i = 0; i < 3; i++) {
-        for (let j = 0; j < 4; j++) o[4 * i + j] = R[3 * i] * n[j] + R[3 * i + 1] * n[4 + j] + R[3 * i + 2] * n[8 + j];
-        o[4 * i + 3] += p[i];
+        for (let j = 0; j < 4; j++) M[w + 4 * i + j] = W[w + 4 * i] * Ni[w + j] + W[w + 4 * i + 1] * Ni[w + 4 + j] + W[w + 4 * i + 2] * Ni[w + 8 + j];
+        M[w + 4 * i + 3] += W[w + 4 * i + 3];
       }
-      bt.set(o, 12 * b);
     }
+    bt.set(M);
     this.bodyTex.needsUpdate = true;
     // tendon paths, resampled like the build, and their displacement from the blended bone motion
-    const wa = d.ten_wrapadr as Int32Array, wn = d.ten_wrapnum as Int32Array, wo = d.wrap_obj as Int32Array, wx = d.wrap_xpos as Float64Array;
-    const pt = this.pathData, NS = this.ns, path = this.path, cum = this.cum;
+    const pt = this.pathData, NS = this.ns, path = this.path, cum = this.cum, ls = this.src.scale() / this.lenScale0;
     for (let k = 0; k < this.nu; k++) {
-      const t = this.tendonOf[k], a0 = wa[t], n = wn[t];
-      let np = 0;
-      for (let q = a0; q < a0 + n; q++) { if (wo[q] === -2) { if (np >= 2) break; continue; } if (np >= 64) break; path[3 * np] = wx[3 * q]; path[3 * np + 1] = wx[3 * q + 1]; path[3 * np + 2] = wx[3 * q + 2]; np++; }
+      const np = this.src.path(k, path);
       cum[0] = 0;
       for (let q = 1; q < np; q++) cum[q] = cum[q - 1] + Math.hypot(path[3 * q] - path[3 * q - 3], path[3 * q + 1] - path[3 * q - 2], path[3 * q + 2] - path[3 * q - 1]);
-      const L = np > 1 ? cum[np - 1] : this.pathL[k];
-      const bul = Math.min(Math.max(Math.sqrt(this.pathL[k] / Math.max(L, 1e-4)), 0.9), 1.18) * (1 + 0.14 * Math.min(act[k], 1));
+      const L = np > 1 ? cum[np - 1] : this.pathL[k] * ls;
+      const bul = Math.min(Math.max(Math.sqrt(this.pathL[k] * ls / Math.max(L, 1e-4)), 0.9), 1.18) * (1 + 0.14 * Math.min(act[k], 1));
       let seg = 1;
       for (let s = 0; s < NS; s++) {
         const row = 4 * (k * 2 * NS + 2 * s), j = k * NS + s;

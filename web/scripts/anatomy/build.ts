@@ -7,19 +7,21 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 
-const SRC = '../.zanatomy', OUT = 'public/anatomy';
+// twin: 'full' = MyoFullBody on MuJoCo (spine page), 'live' = the Motion Twin (Lenhart skeleton, 44 muscles per side)
+const TWIN = (process.argv[2] ?? 'full') as 'full' | 'live';
+const SRC = '../.zanatomy', MSRC = TWIN === 'live' ? `${SRC}/live` : SRC, OUT = TWIN === 'live' ? 'public/anatomy/live' : 'public/anatomy';
 const NS = 16;                                    // samples along each tendon path (runtime uses the same)
 
 type V3 = [number, number, number];
 type Sim = { s: number; R: number[]; t: V3 };      // x' = s R x + t (R row-major 3x3)
 const ex = JSON.parse(readFileSync(`${SRC}/extract.json`, 'utf8'));
 const exBuf = readFileSync(`${SRC}/extract.bin`);
-const md = JSON.parse(readFileSync(`${SRC}/model.json`, 'utf8')) as {
+const md = JSON.parse(readFileSync(`${MSRC}/model.json`, 'utf8')) as {
   bodies: { name: string; parent: number; pos: number[]; mat: number[] }[];
   meshes: { body: number; mesh: string; off: number; n: number }[];
   acts: { name: string; pts: number[]; bodies: number[]; fmax: number }[];
 };
-const mb = readFileSync(`${SRC}/model_bones.bin`); const modelPts = new Float32Array(mb.buffer, mb.byteOffset, mb.byteLength / 4);
+const mb = readFileSync(`${MSRC}/model_bones.bin`); const modelPts = new Float32Array(mb.buffer, mb.byteOffset, mb.byteLength / 4);
 const bodyIx = new Map(md.bodies.map((b, i) => [b.name, i]));
 
 function geom(e: { off: number; nv: number; ni: number }) {
@@ -110,11 +112,26 @@ class Grid {
 }
 
 // ---- 1. fit ----
+// which model body each Z-Anatomy bone moves with (null: the model's own bone stays: hands, feet, patellae)
+function boneBody(b: { body: string; name: string }): string | null {
+  if (TWIN === 'full') return b.body;
+  const n = b.name, sd = n.endsWith('.l') ? 'L' : n.endsWith('.r') ? 'R' : '';
+  if (/^(Hip bone|Sacrum|Coccyx)/.test(n)) return 'pelvis';
+  if (/^Vertebra [LT]|rib\.|^Costal cartilage|sternum|^Clavicle|^Scapula/.test(n)) return 'torso';
+  if (/^Vertebra C|^(Frontal|Occipital|Parietal|Temporal|Sphenoid|Maxilla|Zygomatic)|^Mandible/.test(n)) return 'head';
+  if (/^Femur/.test(n)) return `femur_${sd}`;
+  if (/^(Tibia|Fibula)/.test(n)) return `tibia_${sd}`;
+  if (/^Humerus/.test(n)) return `humerus_${sd}`;
+  if (/^Ulna/.test(n)) return `forearm_${sd}`;
+  if (/^Radius/.test(n)) return `radius_${sd}`;
+  return null;
+}
 const zBones = new Map<string, number[]>();          // body -> Z-Anatomy bone points (full)
 const zShow = new Map<string, { name: string; pos: Float32Array; idx: Uint32Array }[]>();
 for (const b of ex.bones) {
-  const g = geom(b.full); const arr = zBones.get(b.body) ?? []; for (const v of g.pos) arr.push(v); zBones.set(b.body, arr);
-  const s = geom(b.show); (zShow.get(b.body) ?? zShow.set(b.body, []).get(b.body)!).push({ name: b.name, pos: s.pos, idx: s.idx });
+  const body = boneBody(b); if (!body) continue;
+  const g = geom(b.full); const arr = zBones.get(body) ?? []; for (const v of g.pos) arr.push(v); zBones.set(body, arr);
+  const s = geom(b.show); (zShow.get(body) ?? zShow.set(body, []).get(body)!).push({ name: b.name, pos: s.pos, idx: s.idx });
 }
 const modelOf = (body: string) => { const bi = bodyIx.get(body)!; const out: number[] = []; for (const m of md.meshes) if (m.body === bi) for (let k = 0; k < 3 * m.n; k++) out.push(modelPts[3 * m.off + k]); return out; };
 // global similarity from centroids of the registered bodies (both atlases stand upright, z up, facing -y)
@@ -191,6 +208,7 @@ const LEG: [RegExp, string[]][] = [
   [/^Rectus femoris/, ['recfem']], [/^Sartorius/, ['sart']], [/^Semimembranosus/, ['semimem']], [/^Semitendinosus/, ['semiten']], [/^Soleus/, ['soleus']],
   [/^Tensor fasciae latae/, ['tfl']], [/^Tibialis anterior/, ['tibant']], [/^Tibialis posterior/, ['tibpost']], [/^Vastus intermedius/, ['vasint']],
   [/^Vastus lateralis/, ['vaslat']], [/^Vastus medialis/, ['vasmed']], [/^Fibularis brevis/, ['perbrev']], [/^Fibularis longus/, ['perlong']],
+  [/gemellus/, ['gem']], [/^Pectineus/, ['pect']], [/^Quadratus femoris/, ['quadfem']], [/^Fibularis tertius/, ['pertert']],
 ];
 const TRUNK: [RegExp, RegExp][] = [
   [/^Psoas major/, /^(Ps_|psoas_)/], [/^Rectus abdominis/, /^rect_abd_/], [/^Iliocostalis lumborum/, /^IL_L/], [/^Iliocostalis thoracis/, /^IL_R/],
@@ -244,13 +262,23 @@ function onPath(k: number, x: number, y: number, z: number) {
 }
 // nearest model bodies (for muscles with no actuator): distance to each body's bone vertices
 const bodyPts = md.bodies.map((_, bi) => { const P: number[] = []; for (const m of md.meshes) if (m.body === bi) { const step = Math.max(1, Math.floor(m.n / 400)); for (let k = 0; k < m.n; k += step) P.push(modelPts[3 * (m.off + k)], modelPts[3 * (m.off + k) + 1], modelPts[3 * (m.off + k) + 2]); } return P; });
-const skipBodies = /lunate|scaphoid|pisiform|triquetrum|capitate|trapez|hamate|mc_|mc$|ph_|thumb|toes|patella/;
+const skipBodies = TWIN === 'live' ? /^(patella|thumb|index|middle|ring|little)/ : /lunate|scaphoid|pisiform|triquetrum|capitate|trapez|hamate|mc_|mc$|ph_|thumb|toes|patella/;
+const ARMLIKE = /deltoid|pectoralis|latissimus|teres|supraspinatus|infraspinatus|subscapularis|brachii|brachialis|brachioradialis|coracobrachialis|anconeus|carpi|pronator|supinator|palmaris|^(Extensor|Flexor) (digitorum|pollicis|indicis|digiti)|digitorum (profundus|superficialis)/i;
+function allowBody(zname: string, body: string) {
+  if (TWIN === 'live') {
+    const sd = zname.endsWith('.l') ? 'L' : 'R';
+    if (/^(pelvis|torso|head)$/.test(body)) return !(LIMB_MUSCLE.test(zname) && body !== 'pelvis') && !(ARMLIKE.test(zname) && body === 'head');
+    if (ARMLIKE.test(zname)) return new RegExp(`^(humerus|forearm|radius|hand)_${sd}$`).test(body);
+    if (LIMB_MUSCLE.test(zname)) return new RegExp(`^(femur|tibia)_${sd}$`).test(body);
+    return false;
+  }
+  return (LIMB_MUSCLE.test(zname) ? LIMB_BODIES : TRUNK_BODIES).test(body);
+}
 // which bones a muscle without paths may follow: the trunk and girdle ones never follow the arm or leg bones
 const TRUNK_BODIES = /^(torso|neck|head|scapula_[rl]|clavicle_[rl]|lumbar\d|sacrum|pelvis)$/, LIMB_BODIES = /^(pelvis|femur|tibia|talus|calcn|humerus|ulna|radius)/;
 const LIMB_MUSCLE = /gemellus|obturator|quadratus femoris|pectineus|popliteus|plantaris|fibularis/i;
 function nearBodies(x: number, y: number, z: number, zname = '') {
-  const allow = LIMB_MUSCLE.test(zname) ? LIMB_BODIES : TRUNK_BODIES;
-  const ds = bodyPts.map((P, bi) => { if (!P.length || skipBodies.test(md.bodies[bi].name) || !allow.test(md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
+  const ds = bodyPts.map((P, bi) => { if (!P.length || skipBodies.test(md.bodies[bi].name) || !allowBody(zname, md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
   const o = ds.map((d, i) => i).sort((a, b) => ds[a] - ds[b]);
   // Shepard weights on the two nearest bodies: smooth across a sheet spanning two bones
   const w1 = 1 / (ds[o[0]] ** 2 + 4e-4) ** 2, w2 = 1 / (ds[o[1]] ** 2 + 4e-4) ** 2;
@@ -318,7 +346,7 @@ for (const [body, list] of zShow) {
 }
 const DISC_BODIES: Record<string, [string, string]> = { 'T12-L1': ['lumbar1', 'torso'], 'L1-L2': ['lumbar2', 'lumbar1'], 'L2-L3': ['lumbar3', 'lumbar2'], 'L3-L4': ['lumbar4', 'lumbar3'], 'L4-L5': ['lumbar5', 'lumbar4'], 'L5-S1': ['sacrum', 'lumbar5'] };
 const discOut: { name: string; lower: number; upper: number; pos: number[]; idx: number[]; nrm: number[]; al: number[] }[] = [];
-for (const dsc of ex.discs) {
+for (const dsc of TWIN === 'full' ? ex.discs : []) {
   const lvl = dsc.name.replace('Intervertebral disc ', ''), [lo, up] = DISC_BODIES[lvl], g = geom(dsc.mesh);
   const pos: number[] = []; for (let v = 0; v < g.pos.length; v += 3) pos.push(...warp(g.pos[v], g.pos[v + 1], g.pos[v + 2]));
   // blend from the lower vertebra (0) to the upper (1) by height along the line between the two body origins
@@ -351,7 +379,8 @@ class Writer {
   }
 }
 // positions quantised to 16 bits over the model's bounding box
-const BOX = { lo: [-0.4, -0.25, -0.02], size: [0.8, 0.7, 1.84] };
+// the twin's own axes: MuJoCo model space is z up; the Motion Twin is y up (and a little larger)
+const BOX = TWIN === 'live' ? { lo: [-0.5, -0.06, -0.45], size: [1.0, 2.0, 0.9] } : { lo: [-0.4, -0.25, -0.02], size: [0.8, 0.7, 1.84] };
 const q16 = (pos: number[]) => { const o = new Uint16Array(pos.length); for (let i = 0; i < pos.length; i++) { const a = i % 3; o[i] = Math.round(Math.min(Math.max((pos[i] - BOX.lo[a]) / BOX.size[a], 0), 1) * 65535); } return o; };
 const s8 = (n: number[]) => Int8Array.from(n, (v) => Math.round(Math.max(-1, Math.min(1, v)) * 127));
 mkdirSync(OUT, { recursive: true });
@@ -378,7 +407,7 @@ lods.forEach((D, L) => {
   w.add('pathP', pathBlock.P); w.add('pathBa', pathBlock.ba); w.add('pathBb', pathBlock.bb); w.add('pathAl', pathBlock.al); w.add('pathL', pathBlock.L);
   w.add('bodyNeutral', bodyNeutral);
   const size = w.write(`${OUT}/shared.bin`, {
-    ns: NS, box: BOX, nbody: md.bodies.length, nu: md.acts.length, acts: md.acts.map((a) => a.name),
+    twin: TWIN, scaleK: (md as { scaleK?: number }).scaleK ?? 1, ns: NS, box: BOX, nbody: md.bodies.length, nu: md.acts.length, acts: md.acts.map((a) => a.name), bodyNames: md.bodies.map((b) => b.name),
     bones: boneOut.map((b) => b.name), boneBodies: [...new Set(boneOut.map((b) => md.bodies[b.body].name))], discs: discOut.map((d) => d.name),
     muscles, fit: fitErr,
     source: 'Z-Anatomy (CC BY-SA 4.0), models from BodyParts3D (DBCLS, CC BY-SA 2.1 JP); fitted to MyoFullBody by KINEMA',

@@ -7,7 +7,7 @@ import { SpineLoads, type LevelLoad } from './loads';
 import { Band, type BandResult, type Metric } from './band';
 import { LiftLog, NIOSH_AL, compareLifts, liftsCsv, type Lift } from './lift';
 import { spineSelfTest } from './selftest';
-import { AnatomyView, type AnatomyLook } from './anatomy';
+import { AnatomyView, fullBodySource, type AnatomyLook } from './anatomy';
 import { anatomyChecks } from './anatomy_check';
 
 /** NIOSH compression reference lines (N): action limit and maximum permissible limit. */
@@ -35,7 +35,7 @@ function getBand(force: boolean, now: number): BandResult | null {
 /** The anatomical muscles, bones and discs (M3); until they arrive the full-body tubes stand in. */
 function loadAnatomy(ctx: FullBodyContext) {
   const lod = matchMedia('(max-width: 900px), (pointer: coarse)').matches ? 1 : 0;
-  const a = new AnatomyView(ctx.engine);
+  const a = new AnatomyView(fullBodySource(ctx.engine));
   ctx.view.group.add(a.group);
   a.load(import.meta.env.BASE_URL, lod).then(() => {
     anatomy = a;

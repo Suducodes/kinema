@@ -310,6 +310,20 @@ Built: `blender/anatomy/extract.py` (Blender, headless), `web/scripts/anatomy/{m
 - **Stretch**: in the self-test stoop the 99th percentile triangle edge stretch is about 1.5x; most of it is latissimus, rhomboids
   and adductor magnus lengthening with the arms forward and the hips flexed.
 
+### M3b: the same anatomy on the Motion Twin (2026-12-06)
+
+The Motion Twin (`live.html`) runs a different skeleton (Lenhart 2015, 49 segments, 88 muscle routes), so the Spine meshes cannot be
+imported as they are. Instead `build.ts live` refits the same Z-Anatomy extraction to that skeleton and binds it to its routes:
+- `web/scripts/anatomy/live_dump.ts` (`npm run anatomy-dump-live`) dumps the standing pose, bone meshes and routes the way the page
+  calibrates them; `npm run anatomy-build-live` writes `web/public/anatomy/live/` (fit residual 2.3-4.9 mm).
+- `web/src/spine/anatomy.ts` now takes an `AnatomySource` (bodies, paths, scale); `fullBodySource` is the MuJoCo one, `web/src/live/anatomy.ts`
+  `liveSource` is the Motion Twin one (segment poses incl. uniform scale; route points fixed in segments, right side mirrored in z).
+- The live twin is y-up, so the quantisation box is per twin (a MuJoCo-frame box clamped the upper body into a line: caught on the first render).
+- The page's tube muscles and the replaced bones are hidden when the anatomy is ready; the softbox environment, floor, shadows and X-ray
+  layers are the page's own. The torso is one rigid segment there (L5/S1), no arm or trunk routes, no discs.
+- Checks after the change: spine self-test 20/20 (10 reported), full-body page knee 2.9 deg / hip 3.6 deg / ankle 0.9 deg / standing 1.00 BW,
+  `spine-test` passes, `tsc` clean; live demo ran at about 35 fps in the small in-app pane (LOD 1). Phone not yet measured.
+
 ## 7. Risks
 
 | Risk | Mitigation |
