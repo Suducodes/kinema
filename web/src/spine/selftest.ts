@@ -14,6 +14,17 @@ import { passiveFlexionMoment } from './passive';
  */
 export interface CheckRow { name: string; value: string; expect: string; pass: boolean | null }
 
+/** A pose: joint angles (deg) plus the pelvis pitched forward by `pitch` (deg) about the body's left-right axis. */
+export function posePreset(e: FullBodyEngine, set: Record<string, number>) {
+  const q = e.neutral();
+  for (const [n, v] of Object.entries(set)) if (n !== 'pitch') q[e.qIndex(n)] = v * Math.PI / 180;
+  const th = (set.pitch ?? 0) * Math.PI / 180;
+  if (th) quatPre(q, 3, Math.cos(th / 2), Math.sin(th / 2));   // rotation about +x tips the top toward -y (forward)
+  return q;
+}
+/** Stoop: pelvis 35 deg forward with the thighs kept vertical, lumbar 15 deg flexed, arms hanging forward. */
+export const STOOP_POSE = { pitch: 35, flex_extension: -15, hip_flexion_r: 35, hip_flexion_l: 35, knee_angle_r: 10, knee_angle_l: 10, elv_angle_r: 90, elv_angle_l: 90, shoulder_elv_r: 50, shoulder_elv_l: 50 };
+
 export function spineSelfTest(e: FullBodyEngine, s: SpineLoads, meta: TwinMeta) {
   const rows: CheckRow[] = [];
   const add = (name: string, value: string, expect: string, pass: boolean | null) => rows.push({ name, value, expect, pass });
@@ -38,16 +49,8 @@ export function spineSelfTest(e: FullBodyEngine, s: SpineLoads, meta: TwinMeta) 
     }
     return { Fz, M };
   };
-  // a pose: joint angles (deg) plus the pelvis pitched forward by `pitch` (deg) about the body's left-right axis
-  const pose = (set: Record<string, number>) => {
-    const q = e.neutral();
-    for (const [n, v] of Object.entries(set)) if (n !== 'pitch') q[e.qIndex(n)] = v * Math.PI / 180;
-    const th = (set.pitch ?? 0) * Math.PI / 180;
-    if (th) quatPre(q, 3, Math.cos(th / 2), Math.sin(th / 2));   // rotation about +x tips the top toward -y (forward)
-    return q;
-  };
-  // stoop: pelvis 35 deg forward with the thighs kept vertical, lumbar 15 deg flexed, arms hanging forward
-  const fwd = { pitch: 35, flex_extension: -15, hip_flexion_r: 35, hip_flexion_l: 35, knee_angle_r: 10, knee_angle_l: 10, elv_angle_r: 90, elv_angle_l: 90, shoulder_elv_r: 50, shoulder_elv_l: 50 };
+  const pose = (set: Record<string, number>) => posePreset(e, set);
+  const fwd = STOOP_POSE;
   const rel = (a: number, b: number) => Math.abs(a - b) / Math.max(Math.abs(b), 1e-9);
 
   // (a) quiet standing

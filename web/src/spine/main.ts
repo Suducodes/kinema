@@ -7,13 +7,15 @@ import { SpineLoads, type LevelLoad } from './loads';
 import { Band, type BandResult, type Metric } from './band';
 import { LiftLog, NIOSH_AL, compareLifts, liftsCsv, type Lift } from './lift';
 import { spineSelfTest } from './selftest';
+import { AnatomyView, type AnatomyLook } from './anatomy';
+import { anatomyChecks } from './anatomy_check';
 
 /** NIOSH compression reference lines (N): action limit and maximum permissible limit. */
 const NIOSH_MPL = 6400;
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const nf = (v: number) => Math.round(v).toLocaleString('en-US');
 
-let spine: SpineLoads, band: Band;
+let spine: SpineLoads, band: Band, anatomy: AnatomyView | null = null;
 const log = new LiftLog();
 const picked: number[] = [];   // lift ids chosen for comparison: [reference, other]
 const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.009, 32), new THREE.MeshBasicMaterial({ color: 0x7fd6a0, transparent: true, opacity: 0.92 }));
@@ -28,6 +30,24 @@ function getBand(force: boolean, now: number): BandResult | null {
   const last = band.last;
   if (last && now - last.t < (force ? BAND_MIN_GAP_S : BAND_EVERY_S)) return last;
   return band.compute(now);
+}
+
+/** The anatomical muscles, bones and discs (M3); until they arrive the full-body tubes stand in. */
+function loadAnatomy(ctx: FullBodyContext) {
+  const lod = matchMedia('(max-width: 900px), (pointer: coarse)').matches ? 1 : 0;
+  const a = new AnatomyView(ctx.engine);
+  ctx.view.group.add(a.group);
+  a.load(import.meta.env.BASE_URL, lod).then(() => {
+    anatomy = a;
+    disc.visible = false;
+    ctx.view.tubesOff = true;
+    for (const b of a.boneBodies) ctx.view.hiddenBodies.add(b);
+    ctx.view.setLook(ctx.view.look);
+    a.setLook(ctx.view.look as AnatomyLook);
+    a.update(ctx.engine.act);
+  }).catch((err) => { console.error(err); ctx.toast('Anatomy could not load; showing the simple muscle view.'); ctx.view.group.remove(a.group); });
+  document.querySelectorAll<HTMLButtonElement>('#look button').forEach((b) => b.addEventListener('click', () => anatomy?.setLook(b.dataset.look as AnatomyLook)));
+  (window as unknown as { __anatomy: () => AnatomyView | null }).__anatomy = () => anatomy;
 }
 
 runFullBody({
@@ -49,6 +69,7 @@ runFullBody({
     }));
     buildSpinePane(ctx);
     buildLiftsPane(ctx);
+    loadAnatomy(ctx);
   },
   frame(ctx) {
     const e = ctx.engine, now = performance.now() / 1000;
@@ -57,6 +78,7 @@ runFullBody({
     const b = spine.levels[0].body, xp = e.d.xpos as Float64Array, R = (e.d.xmat as Float64Array).subarray(9 * b, 9 * b + 9);
     disc.matrix.set(R[0], R[1], R[2], xp[3 * b], R[3], R[4], R[5], xp[3 * b + 1], R[6], R[7], R[8], xp[3 * b + 2], 0, 0, 0, 1);
     (disc.material as THREE.MeshBasicMaterial).color.copy(loadColor(o[0].compression));
+    if (anatomy?.ready) { anatomy.update(e.act); anatomy.setDiscLoads({ 'L5-S1': o[0].compression, 'L4-L5': o[1].compression }); }
     // lifts
     log.heightScale = e.heightM / 1.75;
     const hand = (['R', 'L'] as const).reduce((a, s) => a + e.gripWorld(s)[2], 0) / 2 * e.k;
@@ -109,6 +131,7 @@ function buildSpinePane(ctx: FullBodyContext) {
       <p>Everything above the disc (trunk, head, arms, the held load) is weighed and its motion taken into account; then the force of every muscle crossing the disc (shared by least effort) and the passive tissue tension are added. Foot forces act below the disc and do not enter.</p>
       <p><b>The range</b> is a sensitivity range, not a confidence interval. The frame is re-solved with one input changed at a time: trunk angle ±5° (a placeholder for the camera's error until the pilot measures it), the lumbar-to-hip split at the ends of the reported range (23.9–60° lumbar in a forward bend, Esola et al. 1996), muscles braced at 10% of their strength (this only raises the load), and the held load ±10%. The effects are combined as root-sum-square. It does not cover model error, tracking dropouts, or backrest and arm support.</p>
       <p>The central value uses least-effort muscle sharing, which leaves out bracing and abdominal pressure and tends to under-estimate compression. The camera sees the shoulder-hip line, not the lumbar curve: the lumbar-hip split follows Esola et al. 1996 (41.6° lumbar of a 111° forward bend). Passive tissue: Watt et al. 2022 flexion stiffness, as a tension 5 cm behind the disc. When the model's back muscles are at capacity, the rest is carried by a reserve extensor 5 cm behind the disc. Assumes no backrest and no arm support. The NIOSH lines are context, not a verdict.</p>
+      <p><b>The anatomy</b> (Z-Anatomy meshes, CC BY-SA 4.0) is fitted to the model's skeleton and moves along the model's own muscle paths: each muscle shortens, bulges and glows with the simulated activation. Muscles drawn without colour (trapezius, serratus, rhomboids, transversus abdominis and others) are not in the model: they carry no force here and only follow the bones. Only the L5/S1 and L4/L5 discs are coloured by computed load.</p>
       <p>Model estimate for research use; not a diagnostic measurement.</p>
     </details>
     <div class="fb-group">Self-test</div>
@@ -126,6 +149,7 @@ function buildSpinePane(ctx: FullBodyContext) {
   $('sp-check').onclick = () => {
     if (ctx.source() === 'camera') { ctx.toast('Stop the camera first: the self-test uses the same model.'); return; }
     const rows = spineSelfTest(e, spine, ctx.twinMeta);
+    if (anatomy?.ready) rows.push(...anatomyChecks(e, anatomy));
     band.last = null; log.clear(); renderLifts(ctx);
     $('sp-check-out').innerHTML = `<table class="sp-table">${rows.map((r) => `<tr class="${r.pass === null ? '' : r.pass ? 'ok' : 'bad'}"><td>${r.name}<small>${r.expect}</small></td><td>${r.value}</td><td>${r.pass === null ? '' : r.pass ? 'pass' : 'FAIL'}</td></tr>`).join('')}</table>`;
     (window as unknown as { __spinecheck: unknown }).__spinecheck = rows;

@@ -26,6 +26,10 @@ export class FullBodyView {
   private readonly tendonOf: Int32Array;
   readonly muscleMat: THREE.MeshPhysicalMaterial;
   look: Look = 'muscles';
+  /** Another view draws the muscles (the spine page's anatomy): no tubes. */
+  tubesOff = false;
+  /** Bodies whose bones another view draws. */
+  readonly hiddenBodies = new Set<number>();
 
   constructor(private readonly e: FullBodyEngine) {
     const m = e.m;
@@ -94,8 +98,8 @@ export class FullBodyView {
 
   setLook(l: Look) {
     this.look = l;
-    for (const b of this.bones) b.mesh.material = l === 'xray' ? GLASS : BONE;
-    this.muscle.visible = l !== 'bones';
+    for (const b of this.bones) { b.mesh.material = l === 'xray' ? GLASS : BONE; b.mesh.visible = !this.hiddenBodies.has((this.e.m.geom_bodyid as Int32Array)[b.geom]); }
+    this.muscle.visible = l !== 'bones' && !this.tubesOff;
     const sh = (this.muscleMat.userData as { sh?: { uniforms: { uXray: { value: number } } } }).sh;
     if (sh) sh.uniforms.uXray.value = l === 'xray' ? 1 : 0;
     this.xray = l === 'xray';

@@ -45,3 +45,5 @@ vendor_fullbody/
 
 # spine: bundled Node test runners
 web/scripts/spine/.*.mjs
+.zanatomy/
+web/scripts/anatomy/.*.mjs

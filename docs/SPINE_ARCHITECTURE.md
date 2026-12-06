@@ -289,6 +289,27 @@ Differences from the plan above:
 - Demo lifts reach a 0.4 m box (low shelf), not the floor; the performer's arms do not reach lower at these joint settings.
 - Camera path not tested yet: lift detection uses the model's hand heights relative to the standing carrying height.
 
+### M3 status (2026-12-06): done, with deferrals
+
+Built: `blender/anatomy/extract.py` (Blender, headless), `web/scripts/anatomy/{model_dump,build}.ts`, `web/src/spine/anatomy.ts`
+(+ `anatomy_check.ts`), assets in `web/public/anatomy/` with their CC BY-SA notice. Differences from the plan above:
+- **Fit.** One similarity transform per model body from bone ICP (model bone mesh -> Z-Anatomy bones, trimmed, scale held within
+  15% of the global fit), blended near the bones (Gaussian in distance excess, 2.5 cm), instead of a thin-plate spline on
+  landmarks. Median residuals 2-5 mm on all 28 fitted bodies. The neutral pose is the app's own (couplings applied, feet on the floor):
+  the raw `qpos0` left the patellae 58 mm off, which the new neutral-pose check caught.
+- **Skinning.** Two paths per vertex (not four), plus a two-bone linear blend taken from where the primary path runs at that point;
+  the path's displacement from that rigid prediction is added, then the vertex bulges about the path centre
+  (sqrt of rest/current length, 0.9-1.18, +14% at full activation). The tendon paths are resampled to 16 points.
+- **Muscles without actuators** (30 of 112 kinds) follow the nearest trunk/girdle or limb bones (Shepard weights) and are drawn
+  without colour; transversus abdominis, spinalis/semispinalis thoracis and serratus posterior inferior borrow a neighbour's paths for motion only.
+- **Bones** are Z-Anatomy meshes moved rigidly with their body (hands, feet distal of the tarsals and patellae keep the model's own).
+- **Discs**: T12-L1 to L5-S1, blended between their two vertebrae by height; only L5/S1 and L4/L5 are coloured by computed load.
+- **Glow**: emissive activation and an additive glass shader in X-ray mode; selective bloom, depth of field and props are deferred.
+- **Performance** (this laptop, in-app browser): LOD 0 at 1600x1000 renders at 60 fps (median frame 16.5 ms, p95 24.8 ms);
+  the anatomy update costs 0.6 ms CPU. Not yet measured on a phone.
+- **Stretch**: in the self-test stoop the 99th percentile triangle edge stretch is about 1.5x; most of it is latissimus, rhomboids
+  and adductor magnus lengthening with the arms forward and the hips flexed.
+
 ## 7. Risks
 
 | Risk | Mitigation |

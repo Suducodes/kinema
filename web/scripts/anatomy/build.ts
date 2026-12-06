@@ -1,0 +1,388 @@
+// Build web/public/anatomy/*.bin from the Z-Anatomy extract and the MyoFullBody neutral dump.
+//   1. fit: one similarity transform per model body (bone ICP, model -> Z-Anatomy, inverted), blended near the bones
+//   2. map: Z-Anatomy muscle -> the model's actuators of that muscle (name table, side aware)
+//   3. bind: each vertex -> its two nearest tendon paths (actuator, position u along it, weight) and the two bodies
+//      the path runs between at u (linear blend), or the nearest bodies for muscles the model does not have
+// Inputs: ../.zanatomy/{extract.json,extract.bin,model.json,model_bones.bin}. Usage: npm run anatomy-build
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
+
+const SRC = '../.zanatomy', OUT = 'public/anatomy';
+const NS = 16;                                    // samples along each tendon path (runtime uses the same)
+
+type V3 = [number, number, number];
+type Sim = { s: number; R: number[]; t: V3 };      // x' = s R x + t (R row-major 3x3)
+const ex = JSON.parse(readFileSync(`${SRC}/extract.json`, 'utf8'));
+const exBuf = readFileSync(`${SRC}/extract.bin`);
+const md = JSON.parse(readFileSync(`${SRC}/model.json`, 'utf8')) as {
+  bodies: { name: string; parent: number; pos: number[]; mat: number[] }[];
+  meshes: { body: number; mesh: string; off: number; n: number }[];
+  acts: { name: string; pts: number[]; bodies: number[]; fmax: number }[];
+};
+const mb = readFileSync(`${SRC}/model_bones.bin`); const modelPts = new Float32Array(mb.buffer, mb.byteOffset, mb.byteLength / 4);
+const bodyIx = new Map(md.bodies.map((b, i) => [b.name, i]));
+
+function geom(e: { off: number; nv: number; ni: number }) {
+  const pos = new Float32Array(exBuf.buffer.slice(exBuf.byteOffset + e.off, exBuf.byteOffset + e.off + e.nv * 12));
+  const idx = new Uint32Array(exBuf.buffer.slice(exBuf.byteOffset + e.off + e.nv * 12, exBuf.byteOffset + e.off + e.nv * 12 + e.ni * 4));
+  return { pos, idx };
+}
+const apply = (S: Sim, x: number[] | Float32Array, o = 0): V3 => {
+  const R = S.R, a = x[o], b = x[o + 1], c = x[o + 2];
+  return [S.s * (R[0] * a + R[1] * b + R[2] * c) + S.t[0], S.s * (R[3] * a + R[4] * b + R[5] * c) + S.t[1], S.s * (R[6] * a + R[7] * b + R[8] * c) + S.t[2]];
+};
+const invert = (S: Sim): Sim => {
+  const R = S.R, Rt = [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]], s = 1 / S.s;
+  const t = S.t; return { s, R: Rt, t: [-(Rt[0] * t[0] + Rt[1] * t[1] + Rt[2] * t[2]) * s, -(Rt[3] * t[0] + Rt[4] * t[1] + Rt[5] * t[2]) * s, -(Rt[6] * t[0] + Rt[7] * t[1] + Rt[8] * t[2]) * s] };
+};
+
+// ---- small linear algebra: Umeyama similarity from point pairs (3x3 SVD via Jacobi on A^T A) ----
+function svd3(A: number[]) {
+  // A = U S V^T; eigen-decompose A^T A with Jacobi
+  const M = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let k = 0; k < 3; k++) s += A[3 * k + i] * A[3 * k + j]; M[3 * i + j] = s; }
+  const V = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  for (let sweep = 0; sweep < 30; sweep++) {
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      const apq = M[3 * p + q]; if (Math.abs(apq) < 1e-15) continue;
+      const th = 0.5 * Math.atan2(2 * apq, M[3 * q + q] - M[3 * p + p]), c = Math.cos(th), s = Math.sin(th);
+      for (let k = 0; k < 3; k++) { const mkp = M[3 * k + p], mkq = M[3 * k + q]; M[3 * k + p] = c * mkp - s * mkq; M[3 * k + q] = s * mkp + c * mkq; }
+      for (let k = 0; k < 3; k++) { const mpk = M[3 * p + k], mqk = M[3 * q + k]; M[3 * p + k] = c * mpk - s * mqk; M[3 * q + k] = s * mpk + c * mqk; }
+      for (let k = 0; k < 3; k++) { const vkp = V[3 * k + p], vkq = V[3 * k + q]; V[3 * k + p] = c * vkp - s * vkq; V[3 * k + q] = s * vkp + c * vkq; }
+    }
+  }
+  const ev = [M[0], M[4], M[8]], order = [0, 1, 2].sort((a, b) => ev[b] - ev[a]);
+  const Vs = [0, 0, 0, 0, 0, 0, 0, 0, 0], S = [0, 0, 0], U = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  order.forEach((o, j) => { for (let k = 0; k < 3; k++) Vs[3 * k + j] = V[3 * k + o]; S[j] = Math.sqrt(Math.max(ev[o], 0)); });
+  for (let j = 0; j < 3; j++) {
+    const u = [0, 0, 0]; for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) u[i] += A[3 * i + k] * Vs[3 * k + j];
+    const n = Math.hypot(u[0], u[1], u[2]);
+    if (n > 1e-12) for (let i = 0; i < 3; i++) U[3 * i + j] = u[i] / n;
+  }
+  if (S[2] < 1e-9 * S[0]) { // complete U's last column
+    const a = [U[0], U[3], U[6]], b = [U[1], U[4], U[7]];
+    const c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    U[2] = c[0]; U[5] = c[1]; U[8] = c[2];
+  }
+  return { U, S, V: Vs };
+}
+function umeyama(src: number[], dst: number[], w: number[], sRange: [number, number] = [0, Infinity]): Sim {
+  const n = w.length; let W = 0; const ms = [0, 0, 0], mdv = [0, 0, 0];
+  for (let i = 0; i < n; i++) { W += w[i]; for (let a = 0; a < 3; a++) { ms[a] += w[i] * src[3 * i + a]; mdv[a] += w[i] * dst[3 * i + a]; } }
+  for (let a = 0; a < 3; a++) { ms[a] /= W; mdv[a] /= W; }
+  const C = [0, 0, 0, 0, 0, 0, 0, 0, 0]; let vs = 0;
+  for (let i = 0; i < n; i++) {
+    const x = [src[3 * i] - ms[0], src[3 * i + 1] - ms[1], src[3 * i + 2] - ms[2]], y = [dst[3 * i] - mdv[0], dst[3 * i + 1] - mdv[1], dst[3 * i + 2] - mdv[2]];
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) C[3 * a + b] += w[i] * y[a] * x[b];
+    vs += w[i] * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+  }
+  for (let k = 0; k < 9; k++) C[k] /= W; vs /= W;
+  const { U, S, V } = svd3(C);
+  const det = (M: number[]) => M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+  const d = det(U) * det(V) < 0 ? -1 : 1, D = [1, 1, d];
+  const R = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let k = 0; k < 3; k++) s += U[3 * i + k] * D[k] * V[3 * j + k]; R[3 * i + j] = s; }
+  const s = Math.min(Math.max((S[0] + S[1] + d * S[2]) / vs, sRange[0]), sRange[1]);
+  const Rm = [R[0] * ms[0] + R[1] * ms[1] + R[2] * ms[2], R[3] * ms[0] + R[4] * ms[1] + R[5] * ms[2], R[6] * ms[0] + R[7] * ms[1] + R[8] * ms[2]];
+  return { s, R, t: [mdv[0] - s * Rm[0], mdv[1] - s * Rm[1], mdv[2] - s * Rm[2]] };
+}
+
+// ---- uniform grid nearest neighbour ----
+class Grid {
+  private cells = new Map<number, number[]>();
+  constructor(readonly pts: Float32Array | number[], readonly h = 0.01) {
+    for (let i = 0; i < pts.length / 3; i++) { const k = this.key(pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]); let c = this.cells.get(k); if (!c) this.cells.set(k, c = []); c.push(i); }
+  }
+  private key(x: number, y: number, z: number) { return ((Math.floor(x / this.h) + 512) * 1024 + (Math.floor(y / this.h) + 512)) * 1024 + (Math.floor(z / this.h) + 512); }
+  nearest(x: number, y: number, z: number, maxR = 0.3) {
+    const cx = Math.floor(x / this.h), cy = Math.floor(y / this.h), cz = Math.floor(z / this.h);
+    let best = -1, bd = Infinity;
+    for (let r = 0; r * this.h <= maxR; r++) {
+      for (let i = cx - r; i <= cx + r; i++) for (let j = cy - r; j <= cy + r; j++) for (let k = cz - r; k <= cz + r; k++) {
+        if (Math.max(Math.abs(i - cx), Math.abs(j - cy), Math.abs(k - cz)) !== r) continue;
+        const c = this.cells.get(((i + 512) * 1024 + (j + 512)) * 1024 + (k + 512)); if (!c) continue;
+        for (const p of c) { const dx = this.pts[3 * p] - x, dy = this.pts[3 * p + 1] - y, dz = this.pts[3 * p + 2] - z, d = dx * dx + dy * dy + dz * dz; if (d < bd) { bd = d; best = p; } }
+      }
+      if (best >= 0 && Math.sqrt(bd) < r * this.h) break;
+    }
+    return { i: best, d: Math.sqrt(bd) };
+  }
+}
+
+// ---- 1. fit ----
+const zBones = new Map<string, number[]>();          // body -> Z-Anatomy bone points (full)
+const zShow = new Map<string, { name: string; pos: Float32Array; idx: Uint32Array }[]>();
+for (const b of ex.bones) {
+  const g = geom(b.full); const arr = zBones.get(b.body) ?? []; for (const v of g.pos) arr.push(v); zBones.set(b.body, arr);
+  const s = geom(b.show); (zShow.get(b.body) ?? zShow.set(b.body, []).get(b.body)!).push({ name: b.name, pos: s.pos, idx: s.idx });
+}
+const modelOf = (body: string) => { const bi = bodyIx.get(body)!; const out: number[] = []; for (const m of md.meshes) if (m.body === bi) for (let k = 0; k < 3 * m.n; k++) out.push(modelPts[3 * m.off + k]); return out; };
+// global similarity from centroids of the registered bodies (both atlases stand upright, z up, facing -y)
+const bodiesFit = [...zBones.keys()];
+const cz: number[] = [], cm: number[] = [];
+for (const b of bodiesFit) {
+  const Z = zBones.get(b)!, M = modelOf(b); const c = (P: number[]) => { const o = [0, 0, 0]; for (let i = 0; i < P.length; i += 3) for (let a = 0; a < 3; a++) o[a] += P[i + a]; return o.map((v) => v / (P.length / 3)); };
+  cm.push(...c(M)); cz.push(...c(Z));
+}
+const G = umeyama(cm, cz, bodiesFit.map(() => 1), [0.7, 1.4]);       // model -> Z, global
+console.log('global fit: scale', G.s.toFixed(3));
+const fitZ2M = new Map<string, Sim>(); const fitErr: Record<string, string> = {};
+for (const b of bodiesFit) {
+  const Z = zBones.get(b)!, M = modelOf(b), grid = new Grid(Z, 0.008);
+  let S = G;
+  for (let it = 0; it < 60; it++) {
+    const src: number[] = [], dst: number[] = [], ds: number[] = [];
+    for (let i = 0; i < M.length; i += 3) { const p = apply(S, M, i); const n = grid.nearest(p[0], p[1], p[2], 0.15); if (n.i < 0) continue; src.push(M[i], M[i + 1], M[i + 2]); dst.push(Z[3 * n.i], Z[3 * n.i + 1], Z[3 * n.i + 2]); ds.push(n.d); }
+    if (ds.length < 12) throw new Error(`fit ${b}: no correspondences at iteration ${it}`);
+    const med = [...ds].sort((a, b) => a - b)[ds.length >> 1];
+    const w = ds.map((d) => (d < 2.5 * med + 0.002 ? 1 : 0));
+    // the scale is kept near the global one: bones of the two atlases differ in shape, not in the person's size
+    S = umeyama(src, dst, w, [G.s * 0.85, G.s * 1.15]);
+    if (it === 59) fitErr[b] = (1000 * med).toFixed(1) + ' mm';
+  }
+  fitZ2M.set(b, invert(S));
+}
+console.log('fit median residual', JSON.stringify(fitErr));
+
+// warp of a Z-Anatomy point into model space: blend of the nearby bodies' transforms (Gaussian in distance excess)
+const segPts = bodiesFit.map((b) => { const Z = zBones.get(b)!; const step = Math.max(1, Math.floor(Z.length / 3 / 700)); const P: number[] = []; for (let i = 0; i < Z.length; i += 3 * step) P.push(Z[i], Z[i + 1], Z[i + 2]); return P; });
+const segBox = segPts.map((P) => { const lo = [9, 9, 9], hi = [-9, -9, -9]; for (let i = 0; i < P.length; i += 3) for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], P[i + a]); hi[a] = Math.max(hi[a], P[i + a]); } return { lo, hi }; });
+const segSim = bodiesFit.map((b) => fitZ2M.get(b)!);
+const SIG = 0.025;
+function warp(x: number, y: number, z: number): V3 {
+  const dl: number[] = new Array(bodiesFit.length).fill(Infinity);
+  let dmin = Infinity;
+  const boxD = segBox.map(({ lo, hi }) => Math.hypot(Math.max(lo[0] - x, 0, x - hi[0]), Math.max(lo[1] - y, 0, y - hi[1]), Math.max(lo[2] - z, 0, z - hi[2])));
+  const order = boxD.map((d, i) => i).sort((a, b) => boxD[a] - boxD[b]);
+  for (const s of order) {
+    if (boxD[s] > dmin + 3 * SIG) break;
+    const P = segPts[s]; let best = Infinity;
+    for (let i = 0; i < P.length; i += 3) { const dx = P[i] - x, dy = P[i + 1] - y, dz = P[i + 2] - z, d = dx * dx + dy * dy + dz * dz; if (d < best) best = d; }
+    dl[s] = Math.sqrt(best); dmin = Math.min(dmin, dl[s]);
+  }
+  const out: V3 = [0, 0, 0]; let W = 0;
+  for (let s = 0; s < dl.length; s++) {
+    if (!isFinite(dl[s])) continue; const e = (dl[s] - dmin) / SIG; if (e > 3) continue;
+    const w = Math.exp(-e * e), p = apply(segSim[s], [x, y, z]); out[0] += w * p[0]; out[1] += w * p[1]; out[2] += w * p[2]; W += w;
+  }
+  return [out[0] / W, out[1] / W, out[2] / W];
+}
+
+// ---- 2. map muscles to actuators ----
+const ARM: [RegExp, string[]][] = [
+  [/^Clavicular part of deltoid/, ['DELT1']], [/^Acromial part of deltoid/, ['DELT2']], [/^Scapular spinal part of deltoid/, ['DELT3']],
+  [/^Supraspinatus/, ['SUPSP']], [/^Infraspinatus/, ['INFSP']], [/^Subscapularis/, ['SUBSC']], [/^Teres minor/, ['TMIN']], [/^Teres major/, ['TMAJ']],
+  [/^Clavicular head of pectoralis major/, ['PECM1']], [/^Sternocostal head of pectoralis major/, ['PECM2']], [/^\(Abdominal part of pectoralis major/, ['PECM3']],
+  [/^Latissimus dorsi/, ['LAT1', 'LAT2', 'LAT3']], [/^Coracobrachialis/, ['CORB']],
+  [/^Long head of triceps/, ['TRIlong']], [/^Lateral head of triceps/, ['TRIlat']], [/^Medial head of triceps/, ['TRImed']], [/^Anconeus/, ['ANC']], [/^Supinator/, ['SUP']],
+  [/^Long head of biceps brachii/, ['BIClong']], [/^Short head of biceps brachii/, ['BICshort']], [/^Brachialis/, ['BRA']], [/^Brachioradialis/, ['BRD']],
+  [/^Extensor carpi radialis longus/, ['ECRL']], [/^Extensor carpi radialis brevis/, ['ECRB']], [/extensor carpi ulnaris/, ['ECU']],
+  [/^Flexor carpi radialis/, ['FCR']], [/flexor carpi ulnaris/, ['FCU']], [/^Palmaris longus/, ['PL']], [/pronator teres/, ['PT']], [/^Pronator quadratus/, ['PQ']],
+  [/flexor digitorum superficialis/, ['FDS2', 'FDS3', 'FDS4', 'FDS5']], [/^Flexor digitorum profundus/, ['FDP2', 'FDP3', 'FDP4', 'FDP5']],
+  [/^Extensor digitorum$|^Extensor digitorum muscle/, ['EDC2', 'EDC3', 'EDC4', 'EDC5']], [/^Extensor indicis/, ['EIP']], [/^Extensor pollicis longus/, ['EPL']],
+  [/^Abductor pollicis longus/, ['APL']], [/^Flexor pollicis longus/, ['FPL']],
+];
+const LEG: [RegExp, string[]][] = [
+  [/^Adductor brevis/, ['addbrev']], [/^Adductor longus/, ['addlong']], [/^Adductor magnus/, ['addmagDist', 'addmagIsch', 'addmagMid']], [/^\(Adductor minimus/, ['addmagProx']],
+  [/^Gracilis/, ['grac']], [/^Long head of biceps femoris/, ['bflh']], [/^Short head of biceps femoris/, ['bfsh']],
+  [/^Extensor digitorum longus/, ['edl']], [/^Extensor hallucis longus/, ['ehl']], [/^Flexor digitorum longus/, ['fdl']], [/^Flexor hallucis longus/, ['fhl']],
+  [/^Lateral head of gastrocnemius/, ['gaslat']], [/^Medial head of gastrocnemius/, ['gasmed']], [/^Gluteus maximus/, ['glmax1', 'glmax2', 'glmax3']],
+  [/^Gluteus medius/, ['glmed1', 'glmed2', 'glmed3']], [/^Gluteus minimus/, ['glmin1', 'glmin2', 'glmin3']], [/^Iliacus/, ['iliacus']], [/^Piriformis/, ['piri']],
+  [/^Rectus femoris/, ['recfem']], [/^Sartorius/, ['sart']], [/^Semimembranosus/, ['semimem']], [/^Semitendinosus/, ['semiten']], [/^Soleus/, ['soleus']],
+  [/^Tensor fasciae latae/, ['tfl']], [/^Tibialis anterior/, ['tibant']], [/^Tibialis posterior/, ['tibpost']], [/^Vastus intermedius/, ['vasint']],
+  [/^Vastus lateralis/, ['vaslat']], [/^Vastus medialis/, ['vasmed']], [/^Fibularis brevis/, ['perbrev']], [/^Fibularis longus/, ['perlong']],
+];
+const TRUNK: [RegExp, RegExp][] = [
+  [/^Psoas major/, /^(Ps_|psoas_)/], [/^Rectus abdominis/, /^rect_abd_/], [/^Iliocostalis lumborum/, /^IL_L/], [/^Iliocostalis thoracis/, /^IL_R/],
+  [/^Longissimus thoracis/, /^LTp[TL]_/], [/^Quadratus lumborum/, /^QL_/], [/^Multifidus (lumborum|thoracis)/, /^MF_/],
+  [/^External abdominal oblique/, /^EO\d/], [/^Internal abdominal oblique/, /^IO\d/],
+];
+const actIx = new Map(md.acts.map((a, i) => [a.name, i]));
+// muscles the model does not have, moved by a neighbour's paths (motion only: drawn as carrying no force)
+const SURROGATE: [RegExp, RegExp][] = [
+  [/^Transversus abdominis/, /^IO\d/], [/^(Spinalis|Semispinalis) thoracis/, /^(LTpT_T|MF_m1)/], [/^Serratus posterior inferior/, /^IL_R/],
+];
+function surrogateFor(zname: string): number[] {
+  const side = /\.l$/.test(zname) ? '_l' : '_r', base = zname.replace(/\.(l|r)$/, '');
+  for (const [re, are] of SURROGATE) if (re.test(base)) return md.acts.map((a, i) => (are.test(a.name) && a.name.endsWith(side) ? i : -1)).filter((i) => i >= 0);
+  return [];
+}
+function actuatorsFor(zname: string): number[] {
+  const side = /\.l$/.test(zname) ? 'L' : /\.r$/.test(zname) ? 'R' : '';
+  const base = zname.replace(/\.(l|r)$/, '');
+  for (const [re, names] of ARM) if (re.test(base)) return names.map((n) => actIx.get(side === 'L' ? `${n}_left` : n)!).filter((i) => i !== undefined);
+  for (const [re, names] of LEG) if (re.test(base)) return names.map((n) => actIx.get(`${n}_${side === 'L' ? 'l' : 'r'}`)!).filter((i) => i !== undefined);
+  for (const [re, are] of TRUNK) if (re.test(base)) return md.acts.map((a, i) => (are.test(a.name) && a.name.endsWith(side === 'L' ? '_l' : '_r') ? i : -1)).filter((i) => i >= 0);
+  return [];
+}
+
+// ---- tendon paths at neutral, resampled to NS points (same rule as the runtime) ----
+type Samp = { P: Float32Array; ba: Uint8Array; bb: Uint8Array; al: Float32Array; L: number };
+const samples: Samp[] = md.acts.map((a) => {
+  const n = a.pts.length / 3, cum = [0];
+  for (let k = 1; k < n; k++) cum.push(cum[k - 1] + Math.hypot(a.pts[3 * k] - a.pts[3 * k - 3], a.pts[3 * k + 1] - a.pts[3 * k - 2], a.pts[3 * k + 2] - a.pts[3 * k - 1]));
+  const L = cum[n - 1] || 1, P = new Float32Array(3 * NS), ba = new Uint8Array(NS), bb = new Uint8Array(NS), al = new Float32Array(NS);
+  let seg = 1;
+  for (let s = 0; s < NS; s++) {
+    const tgt = (s / (NS - 1)) * L; while (seg < n - 1 && cum[seg] < tgt) seg++;
+    const w = Math.min(Math.max((tgt - cum[seg - 1]) / Math.max(cum[seg] - cum[seg - 1], 1e-9), 0), 1);
+    for (let c = 0; c < 3; c++) P[3 * s + c] = a.pts[3 * (seg - 1) + c] + (a.pts[3 * seg + c] - a.pts[3 * (seg - 1) + c]) * w;
+    ba[s] = a.bodies[seg - 1]; bb[s] = a.bodies[seg]; al[s] = ba[s] === bb[s] ? 0 : w;
+  }
+  return { P, ba, bb, al, L };
+});
+// closest point on a resampled path: distance and u in [0, 1]
+function onPath(k: number, x: number, y: number, z: number) {
+  const P = samples[k].P; let bd = Infinity, bu = 0;
+  for (let s = 0; s < NS - 1; s++) {
+    const ax = P[3 * s], ay = P[3 * s + 1], az = P[3 * s + 2], dx = P[3 * s + 3] - ax, dy = P[3 * s + 4] - ay, dz = P[3 * s + 5] - az;
+    const L2 = dx * dx + dy * dy + dz * dz || 1e-12, t = Math.min(Math.max(((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / L2, 0), 1);
+    const ex2 = ax + t * dx - x, ey = ay + t * dy - y, ez = az + t * dz - z, d = ex2 * ex2 + ey * ey + ez * ez;
+    if (d < bd) { bd = d; bu = (s + t) / (NS - 1); }
+  }
+  return { d: Math.sqrt(bd), u: bu };
+}
+// nearest model bodies (for muscles with no actuator): distance to each body's bone vertices
+const bodyPts = md.bodies.map((_, bi) => { const P: number[] = []; for (const m of md.meshes) if (m.body === bi) { const step = Math.max(1, Math.floor(m.n / 400)); for (let k = 0; k < m.n; k += step) P.push(modelPts[3 * (m.off + k)], modelPts[3 * (m.off + k) + 1], modelPts[3 * (m.off + k) + 2]); } return P; });
+const skipBodies = /lunate|scaphoid|pisiform|triquetrum|capitate|trapez|hamate|mc_|mc$|ph_|thumb|toes|patella/;
+// which bones a muscle without paths may follow: the trunk and girdle ones never follow the arm or leg bones
+const TRUNK_BODIES = /^(torso|neck|head|scapula_[rl]|clavicle_[rl]|lumbar\d|sacrum|pelvis)$/, LIMB_BODIES = /^(pelvis|femur|tibia|talus|calcn|humerus|ulna|radius)/;
+const LIMB_MUSCLE = /gemellus|obturator|quadratus femoris|pectineus|popliteus|plantaris|fibularis/i;
+function nearBodies(x: number, y: number, z: number, zname = '') {
+  const allow = LIMB_MUSCLE.test(zname) ? LIMB_BODIES : TRUNK_BODIES;
+  const ds = bodyPts.map((P, bi) => { if (!P.length || skipBodies.test(md.bodies[bi].name) || !allow.test(md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
+  const o = ds.map((d, i) => i).sort((a, b) => ds[a] - ds[b]);
+  // Shepard weights on the two nearest bodies: smooth across a sheet spanning two bones
+  const w1 = 1 / (ds[o[0]] ** 2 + 4e-4) ** 2, w2 = 1 / (ds[o[1]] ** 2 + 4e-4) ** 2;
+  return { b1: o[0], b2: o[1], al: w2 / (w1 + w2) };
+}
+
+// ---- 3. bind and write ----
+type Lod = { pos: number[]; nrm: number[]; k1: number[]; k2: number[]; u1: number[]; u2: number[]; w: number[]; b1: number[]; b2: number[]; al: number[]; fl: number[]; idx: number[]; ranges: number[] };
+const newLod = (): Lod => ({ pos: [], nrm: [], k1: [], k2: [], u1: [], u2: [], w: [], b1: [], b2: [], al: [], fl: [], idx: [], ranges: [] });
+const lods = [newLod(), newLod()];
+const muscles: { name: string; acts: string[] }[] = [];
+const normalsOf = (pos: number[], idx: Uint32Array | number[], v0: number, nv: number) => {
+  const n = new Float32Array(3 * nv);
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+    const A = 3 * (v0 + a), B = 3 * (v0 + b), C = 3 * (v0 + c);
+    const e1 = [pos[B] - pos[A], pos[B + 1] - pos[A + 1], pos[B + 2] - pos[A + 2]], e2 = [pos[C] - pos[A], pos[C + 1] - pos[A + 1], pos[C + 2] - pos[A + 2]];
+    const cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz2 = e1[0] * e2[1] - e1[1] * e2[0];
+    for (const v of [a, b, c]) { n[3 * v] += cx; n[3 * v + 1] += cy; n[3 * v + 2] += cz2; }
+  }
+  for (let v = 0; v < nv; v++) { const l = Math.hypot(n[3 * v], n[3 * v + 1], n[3 * v + 2]) || 1; n[3 * v] /= l; n[3 * v + 1] /= l; n[3 * v + 2] /= l; }
+  return n;
+};
+const t0 = Date.now();
+let unmappedNames: string[] = [];
+for (const m of ex.muscles) {
+  const own = actuatorsFor(m.name), sur = own.length ? [] : surrogateFor(m.name), acts = own.length ? own : sur;
+  const flag = own.length ? 0 : 1;   // 1: no force in this model (drawn neutral)
+  if (!own.length) unmappedNames.push(m.name + (sur.length ? ' (moved by neighbours)' : ''));
+  muscles.push({ name: m.name, acts: own.map((k) => md.acts[k].name) });
+  for (const L of [0, 1]) {
+    const g = geom(m[`lod${L}`]), D = lods[L], v0 = D.pos.length / 3, nv = g.pos.length / 3;
+    D.ranges.push(v0, nv, D.idx.length, g.idx.length);
+    for (let v = 0; v < nv; v++) D.pos.push(...warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]));
+    for (const i of g.idx) D.idx.push(i);
+    const N = normalsOf(D.pos, g.idx, v0, nv);
+    for (let v = 0; v < nv; v++) {
+      const x = D.pos[3 * (v0 + v)], y = D.pos[3 * (v0 + v) + 1], z = D.pos[3 * (v0 + v) + 2];
+      D.nrm.push(N[3 * v], N[3 * v + 1], N[3 * v + 2]); D.fl.push(flag);
+      if (acts.length) {
+        const c = acts.map((k) => ({ k, ...onPath(k, x, y, z) })).sort((a, b) => a.d - b.d);
+        const p1 = c[0], p2 = c[1] ?? c[0];
+        const w1 = 1 / (p1.d + 0.004) ** 2, w2 = p2 === p1 ? 0 : 1 / (p2.d + 0.004) ** 2;
+        const s1 = Math.round(p1.u * (NS - 1)), S1 = samples[p1.k];
+        D.k1.push(p1.k); D.k2.push(p2.k); D.u1.push(p1.u); D.u2.push(p2.u); D.w.push(w1 / (w1 + w2));
+        // bodies the primary path runs between at u (interpolated blend along that segment)
+        const sA = Math.min(Math.floor(p1.u * (NS - 1)), NS - 2), f = p1.u * (NS - 1) - sA;
+        void s1;
+        const ba = S1.ba[sA], bb = S1.bb[sA], al0 = S1.al[sA], al1 = S1.bb[sA + 1] === bb && S1.ba[sA + 1] === ba ? S1.al[sA + 1] : (S1.ba[sA + 1] === bb ? 1 : al0);
+        D.b1.push(ba); D.b2.push(bb); D.al.push(Math.min(Math.max(al0 + (al1 - al0) * f, 0), 1));
+      } else {
+        const nb = nearBodies(x, y, z, m.name);
+        D.k1.push(0xffff); D.k2.push(0xffff); D.u1.push(0); D.u2.push(0); D.w.push(0); D.b1.push(nb.b1); D.b2.push(nb.b2); D.al.push(nb.al);
+      }
+    }
+  }
+}
+console.log('bound', ex.muscles.length, 'muscles in', ((Date.now() - t0) / 1000).toFixed(1), 's; no actuator:', [...new Set(unmappedNames.map((n) => n.replace(/\.(l|r)$/, '')))].join(', '));
+
+// bones (Z-Anatomy display meshes, rigid on their model body) and discs (between two vertebrae)
+const boneOut: { body: number; name: string; pos: number[]; idx: number[]; nrm: number[] }[] = [];
+for (const [body, list] of zShow) {
+  const S = fitZ2M.get(body)!;
+  for (const b of list) { const pos: number[] = []; for (let v = 0; v < b.pos.length; v += 3) pos.push(...apply(S, b.pos, v)); boneOut.push({ body: bodyIx.get(body)!, name: b.name, pos, idx: Array.from(b.idx), nrm: Array.from(normalsOf(pos, b.idx, 0, pos.length / 3)) }); }
+}
+const DISC_BODIES: Record<string, [string, string]> = { 'T12-L1': ['lumbar1', 'torso'], 'L1-L2': ['lumbar2', 'lumbar1'], 'L2-L3': ['lumbar3', 'lumbar2'], 'L3-L4': ['lumbar4', 'lumbar3'], 'L4-L5': ['lumbar5', 'lumbar4'], 'L5-S1': ['sacrum', 'lumbar5'] };
+const discOut: { name: string; lower: number; upper: number; pos: number[]; idx: number[]; nrm: number[]; al: number[] }[] = [];
+for (const dsc of ex.discs) {
+  const lvl = dsc.name.replace('Intervertebral disc ', ''), [lo, up] = DISC_BODIES[lvl], g = geom(dsc.mesh);
+  const pos: number[] = []; for (let v = 0; v < g.pos.length; v += 3) pos.push(...warp(g.pos[v], g.pos[v + 1], g.pos[v + 2]));
+  // blend from the lower vertebra (0) to the upper (1) by height along the line between the two body origins
+  const A = md.bodies[bodyIx.get(lo)!].pos, B = md.bodies[bodyIx.get(up)!].pos;
+  const ax = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], an = Math.hypot(ax[0], ax[1], ax[2]); for (let a = 0; a < 3; a++) ax[a] /= an;
+  const h = []; for (let v = 0; v < pos.length; v += 3) h.push(pos[v] * ax[0] + pos[v + 1] * ax[1] + pos[v + 2] * ax[2]);
+  const hmin = Math.min(...h), hmax = Math.max(...h);
+  discOut.push({ name: lvl, lower: bodyIx.get(lo)!, upper: bodyIx.get(up)!, pos, idx: Array.from(g.idx), nrm: Array.from(normalsOf(pos, g.idx, 0, pos.length / 3)), al: h.map((x) => (x - hmin) / (hmax - hmin || 1)) });
+}
+
+// neutral path samples for the runtime (path displacement against the blended bone motion)
+const pathBlock = { P: new Float32Array(md.acts.length * NS * 3), ba: new Uint8Array(md.acts.length * NS), bb: new Uint8Array(md.acts.length * NS), al: new Float32Array(md.acts.length * NS), L: new Float32Array(md.acts.length) };
+samples.forEach((s, k) => { pathBlock.P.set(s.P, k * NS * 3); pathBlock.ba.set(s.ba, k * NS); pathBlock.bb.set(s.bb, k * NS); pathBlock.al.set(s.al, k * NS); pathBlock.L[k] = s.L; });
+const bodyNeutral = new Float32Array(md.bodies.length * 12);
+md.bodies.forEach((b, i) => { bodyNeutral.set(b.pos, 12 * i); bodyNeutral.set(b.mat, 12 * i + 3); });
+
+// ---- write: one file per level of detail, plus a shared file (bones, discs, paths) ----
+class Writer {
+  parts: Buffer[] = []; at = 0; meta: Record<string, unknown> = {};
+  add(name: string, arr: ArrayBufferView) {
+    const pad = (4 - (this.at % 4)) % 4; if (pad) { this.parts.push(Buffer.alloc(pad)); this.at += pad; }
+    this.meta[name] = { off: this.at, len: arr.byteLength, type: arr.constructor.name };
+    this.parts.push(Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength)); this.at += arr.byteLength;
+  }
+  write(file: string, extra: Record<string, unknown>) {
+    const head = Buffer.from(JSON.stringify({ ...extra, arrays: this.meta }));
+    const len = Buffer.alloc(4); len.writeUInt32LE(head.length);
+    const body = Buffer.concat([len, head, Buffer.alloc((4 - ((4 + head.length) % 4)) % 4), ...this.parts]);
+    const gz = gzipSync(body, { level: 9 }); writeFileSync(file, gz); return gz.length;
+  }
+}
+// positions quantised to 16 bits over the model's bounding box
+const BOX = { lo: [-0.4, -0.25, -0.02], size: [0.8, 0.7, 1.84] };
+const q16 = (pos: number[]) => { const o = new Uint16Array(pos.length); for (let i = 0; i < pos.length; i++) { const a = i % 3; o[i] = Math.round(Math.min(Math.max((pos[i] - BOX.lo[a]) / BOX.size[a], 0), 1) * 65535); } return o; };
+const s8 = (n: number[]) => Int8Array.from(n, (v) => Math.round(Math.max(-1, Math.min(1, v)) * 127));
+mkdirSync(OUT, { recursive: true });
+const sizes: string[] = [];
+lods.forEach((D, L) => {
+  const w = new Writer();
+  w.add('pos', q16(D.pos)); w.add('nrm', s8(D.nrm));
+  w.add('k', Uint16Array.from(D.k1.flatMap((k, i) => [k, D.k2[i]])));
+  w.add('u', Uint16Array.from(D.u1.flatMap((u, i) => [Math.round(u * 65535), Math.round(D.u2[i] * 65535)])));
+  w.add('w', Uint8Array.from(D.w, (v) => Math.round(v * 255)));
+  w.add('b', Uint8Array.from(D.b1.flatMap((b, i) => [b, D.b2[i], Math.round(D.al[i] * 255), D.fl[i]])));
+  // indices local to each muscle (uint16), offsets in ranges
+  w.add('idx', Uint16Array.from(D.idx)); w.add('ranges', Uint32Array.from(D.ranges));
+  sizes.push(`lod${L}: ${D.pos.length / 3} verts, ${D.idx.length / 3} tris, ${(w.write(`${OUT}/muscles_lod${L}.bin`, { box: BOX, muscles: muscles.map((m) => m.name) }) / 1e6).toFixed(2)} MB`);
+});
+{
+  const w = new Writer();
+  const bp: number[] = [], bn: number[] = [], bi: number[] = [], bb: number[] = [], br: number[] = [];
+  for (const b of boneOut) { const v0 = bp.length / 3; br.push(v0, b.pos.length / 3, bi.length, b.idx.length, b.body); bp.push(...b.pos); bn.push(...b.nrm); bi.push(...b.idx); for (let v = 0; v < b.pos.length / 3; v++) bb.push(b.body); }
+  w.add('bonePos', q16(bp)); w.add('boneNrm', s8(bn)); w.add('boneIdx', Uint16Array.from(bi)); w.add('boneRanges', Uint32Array.from(br));
+  const dp: number[] = [], dn: number[] = [], di: number[] = [], da: number[] = [], dr: number[] = [];
+  for (const d of discOut) { dr.push(dp.length / 3, d.pos.length / 3, di.length, d.idx.length, d.lower, d.upper); dp.push(...d.pos); dn.push(...d.nrm); di.push(...d.idx); da.push(...d.al); }
+  w.add('discPos', Float32Array.from(dp)); w.add('discNrm', s8(dn)); w.add('discIdx', Uint16Array.from(di)); w.add('discAl', Float32Array.from(da)); w.add('discRanges', Uint32Array.from(dr));
+  w.add('pathP', pathBlock.P); w.add('pathBa', pathBlock.ba); w.add('pathBb', pathBlock.bb); w.add('pathAl', pathBlock.al); w.add('pathL', pathBlock.L);
+  w.add('bodyNeutral', bodyNeutral);
+  const size = w.write(`${OUT}/shared.bin`, {
+    ns: NS, box: BOX, nbody: md.bodies.length, nu: md.acts.length, acts: md.acts.map((a) => a.name),
+    bones: boneOut.map((b) => b.name), boneBodies: [...new Set(boneOut.map((b) => md.bodies[b.body].name))], discs: discOut.map((d) => d.name),
+    muscles, fit: fitErr,
+    source: 'Z-Anatomy (CC BY-SA 4.0), models from BodyParts3D (DBCLS, CC BY-SA 2.1 JP); fitted to MyoFullBody by KINEMA',
+  });
+  sizes.push(`shared: ${boneOut.length} bones, ${discOut.length} discs, ${(size / 1e6).toFixed(2)} MB`);
+}
+console.log(sizes.join('\n'));
