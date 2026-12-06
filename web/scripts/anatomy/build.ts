@@ -279,12 +279,70 @@ function allowBody(zname: string, body: string) {
 // which bones a muscle without paths may follow: the trunk and girdle ones never follow the arm or leg bones
 const TRUNK_BODIES = /^(torso|neck|head|scapula_[rl]|clavicle_[rl]|lumbar\d|sacrum|pelvis)$/, LIMB_BODIES = /^(pelvis|femur|tibia|talus|calcn|humerus|ulna|radius)/;
 const LIMB_MUSCLE = /gemellus|obturator|quadratus femoris|pectineus|popliteus|plantaris|fibularis/i;
-function nearBodies(x: number, y: number, z: number, zname = '') {
-  const ds = bodyPts.map((P, bi) => { if (!P.length || (skipBodies.test(md.bodies[bi].name) && !(TWIN === 'live' && FINGERM.test(zname) && /^(thumb|index|middle|ring|little)/.test(md.bodies[bi].name))) || !allowBody(zname, md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
+function nearBodies(x: number, y: number, z: number, zname = '', allow?: RegExp, eps = 4e-4) {
+  const ds = bodyPts.map((P, bi) => { if (!P.length || (skipBodies.test(md.bodies[bi].name) && !(TWIN === 'live' && FINGERM.test(zname) && /^(thumb|index|middle|ring|little)/.test(md.bodies[bi].name))) || !(allow ? allow.test(md.bodies[bi].name) : allowBody(zname, md.bodies[bi].name))) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
   const o = ds.map((d, i) => i).sort((a, b) => ds[a] - ds[b]);
   // Shepard weights on the two nearest bodies: smooth across a sheet spanning two bones
-  const w1 = 1 / (ds[o[0]] ** 2 + 4e-4) ** 2, w2 = 1 / (ds[o[1]] ** 2 + 4e-4) ** 2;
+  const w1 = 1 / (ds[o[0]] ** 2 + eps) ** 2, w2 = 1 / (ds[o[1]] ** 2 + eps) ** 2;
   return { b1: o[0], b2: o[1], al: w2 / (w1 + w2) };
+}
+
+// ---- finger tendons (live twin) ----
+// The atlas hand hangs flat and straight; the twin's fingers rest curled forward and are shorter. A tendon distal of the knuckles
+// is laid along the chain of its finger's segments (distance past the knuckle scaled into the finger, lateral position mapped from
+// the atlas hand's width onto the four fingers, a small offset kept), so it ends where the finger ends and folds with it.
+const FINGER_TENDON = /digitorum(?! longus)|pollicis|indicis|digiti minimi/i;
+const subV = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dotV = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const crossV = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unitV = (a: V3): V3 => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const clampV = (x: number, m: number) => Math.max(-m, Math.min(m, x));
+type Hand = { hand: V3; cen: V3; a: V3; e1: V3; e2: V3; tK: number; smax: number; lMid: number; scale: number; twMid: number; tw: number[]; chains: V3[][]; len: number[][] };
+const HF: Record<string, Hand> = {};
+function prepFingers() {
+  for (const sd of ['R', 'L']) {
+    const bp = (n: string): V3 => md.bodies[bodyIx.get(n)!].pos as V3, hand = bp(`hand_${sd}`);
+    const pts: V3[] = [];
+    for (const m of ex.muscles) {
+      if (!FINGER_TENDON.test(m.name) || /pollicis|hallucis/i.test(m.name) || m.name.endsWith(sd === 'L' ? '.r' : '.l')) continue;
+      const g = geom(m.lod1); for (let v = 0; v < g.pos.length / 3; v++) { const P = warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]); if (P[1] < hand[1] - 0.01) pts.push(P); }
+    }
+    const cen: V3 = [0, 0, 0]; for (const P of pts) for (let a = 0; a < 3; a++) cen[a] += P[a] / pts.length;
+    let a: V3 = unitV([0.1, -1, 0.3]);   // principal direction of the strands below the wrist (power iteration)
+    for (let it = 0; it < 30; it++) { const n: V3 = [0, 0, 0]; for (const P of pts) { const d = subV(P, cen), k = dotV(d, a); for (let c = 0; c < 3; c++) n[c] += d[c] * k; } a = unitV(n); }
+    if (a[1] > 0) a = [-a[0], -a[1], -a[2]];
+    const e1 = unitV(crossV(a, [0, 0, 1])), e2 = crossV(e1, a);
+    const tt = pts.map((P) => dotV(subV(P, hand), a)), tmax = Math.max(...tt), tK = 0.085;
+    const ls = pts.filter((_, i) => tt[i] > tK).map((P) => dotV(subV(P, cen), e1)).sort((x, y) => x - y);
+    const lo = ls[Math.floor(ls.length * 0.05)], hi = ls[Math.floor(ls.length * 0.95)];
+    const tw = ['index', 'middle', 'ring', 'little', 'thumb'].map((f) => dotV(subV(bp(`${f}_p_${sd}`), hand), e1));
+    const twMid = (tw[0] + tw[3]) / 2, chains: V3[][] = [], len: number[][] = [];
+    for (const f of ['index', 'middle', 'ring', 'little', 'thumb']) {
+      const J0 = bp(`${f}_p_${sd}`), J1 = bp(`${f}_m_${sd}`), J2 = bp(`${f}_d_${sd}`);
+      const tip: V3 = [J2[0] + 0.85 * (J2[0] - J1[0]), J2[1] + 0.85 * (J2[1] - J1[1]), J2[2] + 0.85 * (J2[2] - J1[2])], j = [J0, J1, J2, tip];
+      chains.push(j); len.push([0, 1, 2].map((i) => Math.hypot(...subV(j[i + 1], j[i]))));
+    }
+    HF[sd] = { hand, cen, a, e1, e2, tK, smax: Math.max(tmax - tK, 0.02), lMid: (lo + hi) / 2, scale: Math.abs(tw[3] - tw[0]) / (hi - lo || 1), twMid, tw, chains, len };
+    console.log('fingers', sd, 'axis', a.map((x) => x.toFixed(2)).join(','), 'strand pts', pts.length, 'reach', tmax.toFixed(3), 'width', (hi - lo).toFixed(3), '-> twin', Math.abs(tw[3] - tw[0]).toFixed(3));
+  }
+}
+if (TWIN === 'live') prepFingers();
+function relayFinger(P: V3, zname: string): V3 {
+  if (TWIN !== 'live' || !FINGER_TENDON.test(zname) || /hallucis/i.test(zname)) return P;
+  const F = HF[zname.endsWith('.l') ? 'L' : 'R']; if (!F) return P;
+  const t = dotV(subV(P, F.hand), F.a), w = Math.min(Math.max((t - (F.tK - 0.03)) / 0.03, 0), 1);   // blend in over the 3 cm before the knuckle
+  if (w <= 0) return P;
+  const thumb = /pollicis/i.test(zname), l = dotV(subV(P, F.cen), F.e1), tgt = F.twMid + (l - F.lMid) * F.scale;
+  let best = 0, bd = Infinity; if (thumb) best = 4; else for (let i = 0; i < 4; i++) { const d = Math.abs(tgt - F.tw[i]); if (d < bd) { bd = d; best = i; } }
+  const j = F.chains[best], len = F.len[best], total = len[0] + len[1] + len[2];
+  let sd = Math.min(Math.max(t - F.tK, 0) * (total / F.smax), total), seg = 0;
+  while (seg < 2 && sd > len[seg]) { sd -= len[seg]; seg++; }
+  const f = len[seg] ? sd / len[seg] : 0, A = j[seg], B = j[seg + 1];
+  const pt: V3 = [A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f, A[2] + (B[2] - A[2]) * f];
+  const o1 = thumb ? 0 : clampV(tgt - F.tw[best], 0.012), o2 = clampV(dotV(subV(P, F.cen), F.e2), 0.012);
+  const off: V3 = [F.e1[0] * o1 + F.e2[0] * o2, F.e1[1] * o1 + F.e2[1] * o2, F.e1[2] * o1 + F.e2[2] * o2];
+  const d = unitV(subV(B, A)), k = crossV(F.a, d), c = dotV(F.a, d), sn = Math.hypot(...k) || 1e-9, kn = unitV(k), kxv = crossV(kn, off), kd = dotV(kn, off);
+  const R: V3 = [0, 1, 2].map((i) => off[i] * c + kxv[i] * sn + kn[i] * kd * (1 - c)) as V3;
+  return [P[0] + (pt[0] + R[0] - P[0]) * w, P[1] + (pt[1] + R[1] - P[1]) * w, P[2] + (pt[2] + R[2] - P[2]) * w];
 }
 
 // ---- 3. bind and write ----
@@ -314,7 +372,7 @@ for (const m of ex.muscles) {
   for (const L of [0, 1]) {
     const g = geom(m[`lod${L}`]), D = lods[L], v0 = D.pos.length / 3, nv = g.pos.length / 3;
     D.ranges.push(v0, nv, D.idx.length, g.idx.length);
-    for (let v = 0; v < nv; v++) D.pos.push(...warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]));
+    for (let v = 0; v < nv; v++) D.pos.push(...relayFinger(warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]), m.name));
     for (const i of g.idx) D.idx.push(i);
     const N = normalsOf(D.pos, g.idx, v0, nv);
     for (let v = 0; v < nv; v++) {
@@ -330,7 +388,11 @@ for (const m of ex.muscles) {
         const sA = Math.min(Math.floor(p1.u * (NS - 1)), NS - 2), f = p1.u * (NS - 1) - sA;
         void s1;
         const ba = S1.ba[sA], bb = S1.bb[sA], al0 = S1.al[sA], al1 = S1.bb[sA + 1] === bb && S1.ba[sA + 1] === ba ? S1.al[sA + 1] : (S1.ba[sA + 1] === bb ? 1 : al0);
-        D.b1.push(ba); D.b2.push(bb); D.al.push(Math.min(Math.max(al0 + (al1 - al0) * f, 0), 1));
+        if (TWIN === 'live') {
+          // the belly follows the bone it lies on (femur, tibia, foot); the path's own blend ran pelvis to patella along the chord
+          const sd = m.name.endsWith('.l') ? 'L' : 'R', nb = nearBodies(x, y, z, m.name, new RegExp(`^(pelvis|(femur|tibia|foot)_${sd})$`), 9e-4);
+          D.b1.push(nb.b1); D.b2.push(nb.b2); D.al.push(nb.al);
+        } else { D.b1.push(ba); D.b2.push(bb); D.al.push(Math.min(Math.max(al0 + (al1 - al0) * f, 0), 1)); }
       } else {
         const nb = nearBodies(x, y, z, m.name);
         D.k1.push(0xffff); D.k2.push(0xffff); D.u1.push(0); D.u2.push(0); D.w.push(0); D.b1.push(nb.b1); D.b2.push(nb.b2); D.al.push(nb.al);
