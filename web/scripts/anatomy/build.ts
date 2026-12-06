@@ -263,11 +263,13 @@ function onPath(k: number, x: number, y: number, z: number) {
 // nearest model bodies (for muscles with no actuator): distance to each body's bone vertices
 const bodyPts = md.bodies.map((_, bi) => { const P: number[] = []; for (const m of md.meshes) if (m.body === bi) { const step = Math.max(1, Math.floor(m.n / 400)); for (let k = 0; k < m.n; k += step) P.push(modelPts[3 * (m.off + k)], modelPts[3 * (m.off + k) + 1], modelPts[3 * (m.off + k) + 2]); } return P; });
 const skipBodies = TWIN === 'live' ? /^(patella|thumb|index|middle|ring|little)/ : /lunate|scaphoid|pisiform|triquetrum|capitate|trapez|hamate|mc_|mc$|ph_|thumb|toes|patella/;
-const ARMLIKE = /deltoid|pectoralis|latissimus|teres|supraspinatus|infraspinatus|subscapularis|brachii|brachialis|brachioradialis|coracobrachialis|anconeus|carpi|pronator|supinator|palmaris|^(Extensor|Flexor) (digitorum|pollicis|indicis|digiti)|digitorum (profundus|superficialis)/i;
+const FINGERM = /digitorum|pollicis|indicis|digiti/i;
+const ARMLIKE = /deltoid|pectoralis|latissimus|teres|supraspinatus|infraspinatus|subscapularis|brachii|brachialis|brachioradialis|coracobrachialis|anconeus|carpi|pronator|supinator|palmaris|pollicis|indicis|digiti|opponens|^(Extensor|Flexor) digitorum(?! longus)|digitorum (profundus|superficialis)/i;
 function allowBody(zname: string, body: string) {
   if (TWIN === 'live') {
     const sd = zname.endsWith('.l') ? 'L' : 'R';
     if (/^(pelvis|torso|head)$/.test(body)) return !(LIMB_MUSCLE.test(zname) && body !== 'pelvis') && !(ARMLIKE.test(zname) && body === 'head');
+    if (FINGERM.test(zname) && new RegExp(`^(thumb|index|middle|ring|little)_[pmd]_${sd}$`).test(body)) return true;   // finger tendons follow the finger segments
     if (ARMLIKE.test(zname)) return new RegExp(`^(humerus|forearm|radius|hand)_${sd}$`).test(body);
     if (LIMB_MUSCLE.test(zname)) return new RegExp(`^(femur|tibia)_${sd}$`).test(body);
     return false;
@@ -278,7 +280,7 @@ function allowBody(zname: string, body: string) {
 const TRUNK_BODIES = /^(torso|neck|head|scapula_[rl]|clavicle_[rl]|lumbar\d|sacrum|pelvis)$/, LIMB_BODIES = /^(pelvis|femur|tibia|talus|calcn|humerus|ulna|radius)/;
 const LIMB_MUSCLE = /gemellus|obturator|quadratus femoris|pectineus|popliteus|plantaris|fibularis/i;
 function nearBodies(x: number, y: number, z: number, zname = '') {
-  const ds = bodyPts.map((P, bi) => { if (!P.length || skipBodies.test(md.bodies[bi].name) || !allowBody(zname, md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
+  const ds = bodyPts.map((P, bi) => { if (!P.length || (skipBodies.test(md.bodies[bi].name) && !(TWIN === 'live' && FINGERM.test(zname) && /^(thumb|index|middle|ring|little)/.test(md.bodies[bi].name))) || !allowBody(zname, md.bodies[bi].name)) return Infinity; let b = Infinity; for (let i = 0; i < P.length; i += 3) { const d = (P[i] - x) ** 2 + (P[i + 1] - y) ** 2 + (P[i + 2] - z) ** 2; if (d < b) b = d; } return Math.sqrt(b); });
   const o = ds.map((d, i) => i).sort((a, b) => ds[a] - ds[b]);
   // Shepard weights on the two nearest bodies: smooth across a sheet spanning two bones
   const w1 = 1 / (ds[o[0]] ** 2 + 4e-4) ** 2, w2 = 1 / (ds[o[1]] ** 2 + 4e-4) ** 2;
