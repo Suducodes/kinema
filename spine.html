@@ -7,13 +7,13 @@
   <meta name="description" content="KINEMA Spine: live lower-back disc load (L5/S1, L4/L5) from one camera, with a 416-muscle full-body model running on your device. In development." />
   <meta name="theme-color" content="#0d1215" />
   <link rel="icon" type="image/png" href="./icons/favicon-64.png" />
-  <script type="module" crossorigin src="./assets/spine-Btmlnpx7.js"></script>
+  <script type="module" crossorigin src="./assets/spine-wK13PLsA.js"></script>
   <link rel="modulepreload" crossorigin href="./assets/GLTFLoader-LfWqZrzk.js">
-  <link rel="modulepreload" crossorigin href="./assets/preload-helper-DwpHYmej.js">
-  <link rel="modulepreload" crossorigin href="./assets/app-BJbdRra-.js">
+  <link rel="modulepreload" crossorigin href="./assets/preload-helper-B0pVnL3t.js">
+  <link rel="modulepreload" crossorigin href="./assets/app-DBOg9ZWu.js">
   <link rel="stylesheet" crossorigin href="./assets/GLTFLoader-LynM0-so.css">
   <link rel="stylesheet" crossorigin href="./assets/app-B53SM977.css">
-  <link rel="stylesheet" crossorigin href="./assets/spine-ChXSczci.css">
+  <link rel="stylesheet" crossorigin href="./assets/spine-DJr5w514.css">
 </head>
 <body class="fb-page spine-page">
   <canvas id="stage"></canvas>
@@ -29,8 +29,9 @@
   <nav class="fb-controls">
     <div class="seg" id="move">
       <button data-move="squat" aria-pressed="true">Squat</button>
+      <button data-move="liftSquat">Lift: squat</button>
+      <button data-move="liftStoop">Lift: stoop</button>
       <button data-move="lunge">Lunge</button>
-      <button data-move="jump">Jump</button>
     </div>
     <button class="pill accent" id="btn-camera">Use my camera</button>
     <div class="seg" id="look">
@@ -48,6 +49,7 @@
   <aside class="fb-panel" id="panel">
     <nav class="fb-tabs" id="tabs">
       <button data-tab="spine" aria-selected="true">Spine</button>
+      <button data-tab="lifts">Lifts</button>
       <button data-tab="joints">Joints</button>
       <button data-tab="muscles">Muscles</button>
       <button data-tab="check">Self-check</button>
@@ -59,6 +61,7 @@
       <div class="fb-row"><span>L4/L5 compression<small>newtons, body weights</small></span><b>–</b><b></b></div>
       <p class="fb-small" style="margin-top:12px">Meanwhile the trunk flexion measured from your pose is in the Joints tab. Model estimate for research use; not a diagnostic measurement.</p>
     </div>
+    <div class="fb-pane" id="tab-lifts"></div>
     <div class="fb-pane" id="tab-joints">
       <div class="fb-cols"><span></span><b class="r">Right</b><b class="l">Left</b></div>
       <div id="rows"></div>
