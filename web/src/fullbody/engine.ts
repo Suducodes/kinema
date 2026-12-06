@@ -131,6 +131,18 @@ export class FullBodyEngine {
   unfold = new Set<number>();
   /** Coupled dofs treated as locked in the muscle sharing: neither folded nor balanced (their body moves rigidly with its parent). */
   lockDeps = new Set<number>();
+  /** Keep the smoothed foot share fixed (re-solving scenarios of one frame must not advance it). */
+  holdShare = false;
+  /** Add `dq` (rad) to a joint's coordinate, then apply couplings and limits (uncertainty scenarios; the feet stay put). */
+  nudge(name: string, dq: number) {
+    const q = this.d.qpos as Float64Array; q[this.qIndex(name)] += dq;
+    this.applyCouplings(q); this.clampLimits(q); this.mj.mj_kinematics(this.m, this.d);
+  }
+  /** Copy of the current pose, and putting one back. */
+  snapshot() { return Float64Array.from(this.d.qpos as Float64Array); }
+  restore(q: Float64Array) { (this.d.qpos as Float64Array).set(q); this.mj.mj_kinematics(this.m, this.d); }
+  /** Minimum activation per muscle (0-1) the sharing must respect (co-contraction/bracing), or null. */
+  actFloor: Float32Array | null = null;
   /** Per-dof residual allowance (N m) overriding the defaults in the muscle sharing. */
   sigmaOverride = new Map<number, number>();
   /** Net generalised forces per dof (person's units), not folded. */
@@ -494,6 +506,9 @@ export class FullBodyEngine {
     this.solveLoads();
   }
 
+  /** Redo inverse dynamics, ground force and muscle sharing for the current qpos, qvel and qacc (uncertainty scenarios). */
+  resolve() { this.solveLoads(); }
+
   /** Steps 3-5 for the current qpos, qvel and qacc (this.qvel / this.qacc). */
   private solveLoads() {
     const { mj, m, d } = this, q = d.qpos as Float64Array;
@@ -585,7 +600,8 @@ export class FullBodyEngine {
     if (cR && cL) {
       const mR = fr[0].clone().add(fr[1]).multiplyScalar(0.5), mL = fl[0].clone().add(fl[1]).multiplyScalar(0.5), dv = mR.clone().sub(mL);
       const target = THREE.MathUtils.clamp(com.clone().sub(mL).dot(dv) / Math.max(dv.lengthSq(), 1e-6), 0, 1);
-      this.share += (target - this.share) * 0.25; wR = this.fixedShare ?? this.share;
+      if (!this.holdShare) this.share += (target - this.share) * 0.25;
+      wR = this.fixedShare ?? this.share;
     }
     for (const s of ['R', 'L'] as Side[]) {
       const w = s === 'R' ? wR : 1 - wR, Fs = F.clone().multiplyScalar(w), [h, t] = s === 'R' ? fr : fl;
@@ -612,7 +628,7 @@ export class FullBodyEngine {
     const len = d.actuator_length as Float64Array, lr = m.actuator_lengthrange as Float64Array, gp = m.actuator_gainprm as Float64Array, NG = gp.length / nu;
     const k = this.k;
     // per muscle: effective moment arms on the independent dofs (person's units: x k), capacity and passive force
-    const arms: { idx: Int32Array; val: Float64Array }[] = [], cap = new Float64Array(nu), target = new Float64Array(nd);
+    const arms: { idx: Int32Array; val: Float64Array }[] = [], cap = new Float64Array(nu), capS = new Float64Array(nu), target = new Float64Array(nd);
     if (!this.unfold.size) for (let j = 0; j < nd; j++) target[j] = this.tau[S[j]] - this.passiveGen[S[j]];
     else {
       for (let j = 0; j < nd; j++) target[j] = this.tauRaw[S[j]] - this.passiveGen[S[j]];
@@ -630,6 +646,12 @@ export class FullBodyEngine {
       const L0 = (lr[2 * i + 1] - lr[2 * i]) / (P[1] - P[0]), L = P[0] + (len[i] - lr[2 * i]) / L0;
       const F0 = P[2] * this.strength;
       cap[i] = F0 * gainLength(L, P[4], P[5]);
+      const fl = this.actFloor ? this.actFloor[i] : 0;
+      if (fl > 0) {   // a muscle held at its floor activation: that force is given, the sharing works on the rest
+        const ff = cap[i] * fl;
+        for (let a = 0; a < arms[i].idx.length; a++) target[arms[i].idx[a]] -= arms[i].val[a] * ff;
+        capS[i] = cap[i] * (1 - fl);
+      } else capS[i] = cap[i];
       if (this.includePassive) {
         const fp = F0 * passive(L, P[5], P[7]);
         for (let a = 0; a < arms[i].idx.length; a++) target[arms[i].idx[a]] -= arms[i].val[a] * fp;   // passive force helps (or hinders)
@@ -642,7 +664,7 @@ export class FullBodyEngine {
       K.fill(0);
       for (let j = 0; j < nd; j++) { K[j * nd + j] = sig[j] * sig[j]; rhs[j] = target[j]; }
       for (let i = 0; i < nu; i++) {
-        const A = arms[i], c = cap[i];
+        const A = arms[i], c = capS[i];
         if (state[i] === 1) { for (let p = 0; p < A.idx.length; p++) rhs[A.idx[p]] -= A.val[p] * c; continue; }
         if (state[i] === -1 || c <= 0) continue;
         for (let p = 0; p < A.idx.length; p++) { const vp = A.val[p] * c; for (let r = 0; r < A.idx.length; r++) K[A.idx[p] * nd + A.idx[r]] += vp * A.val[r] * c; }
@@ -652,7 +674,7 @@ export class FullBodyEngine {
       for (let i = 0; i < nu; i++) {
         if (state[i] !== 0) { a[i] = state[i] === 1 ? 1 : 0; continue; }
         const A = arms[i]; let v = 0;
-        for (let p = 0; p < A.idx.length; p++) v += A.val[p] * cap[i] * y[A.idx[p]];
+        for (let p = 0; p < A.idx.length; p++) v += A.val[p] * capS[i] * y[A.idx[p]];
         a[i] = v;
         if (v < 0) { state[i] = -1; changed = true; } else if (v > 1) { state[i] = 1; changed = true; }
       }
@@ -661,7 +683,8 @@ export class FullBodyEngine {
     let cost = 0;
     const produced = new Float64Array(nd);
     for (let i = 0; i < nu; i++) {
-      const v = Math.min(Math.max(a[i], 0), 1); this.act[i] = v; this.force[i] = v * cap[i]; cost += v * v;
+      const fl = this.actFloor ? this.actFloor[i] : 0, v = fl + Math.min(Math.max(a[i], 0), 1) * (1 - fl);
+      this.act[i] = v; this.force[i] = v * cap[i]; cost += v * v;
       const A = arms[i]; for (let p = 0; p < A.idx.length; p++) produced[A.idx[p]] += A.val[p] * cap[i] * v;
     }
     this.residual.fill(0);

@@ -276,6 +276,19 @@ Built as planned, with three changes found while testing:
 Also fixed: MuJoCo's cached subtree masses were not updated when segment masses were scaled to the person, which
 shifted the centre of mass (and the foot share) on the full-body page.
 
+### M2 status (2026-12-06): done
+
+Built: the band (`band.ts`), Lift Lab (`lift.ts`, Lifts tab), lift demo performers, and engine support (activation floor, scenario re-solve).
+Differences from the plan above:
+- **Band method.** One-at-a-time scenarios combined root-sum-square, up and down separately, and labelled a sensitivity range (not a
+  confidence interval). Trunk angle +/-5 deg is a placeholder until V4 measures it. The lumbar-share scenario scales the lumbar
+  flexion the passive curve sees to 23.9-60 deg against the 41.6 mean (Esola et al. 1996 abstract); it only matters when the back is
+  flexed. Bracing is a 10% floor on the 162 muscles crossing the lower back and only raises the load (about +490 N in a stoop lift).
+- **Compare** shows the ratio of peaks and its spread over the same scenarios (so errors common to both lifts cancel), plus overlaid
+  curves. Side-by-side anatomy replay moves to M3 (it needs the new visuals).
+- Demo lifts reach a 0.4 m box (low shelf), not the floor; the performer's arms do not reach lower at these joint settings.
+- Camera path not tested yet: lift detection uses the model's hand heights relative to the standing carrying height.
+
 ## 7. Risks
 
 | Risk | Mitigation |

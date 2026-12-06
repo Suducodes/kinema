@@ -66,7 +66,9 @@ KINEMA Spine: live lower-back disc load from one camera (plan: `docs/SPINE_ARCHI
 - **Held load**: entered by the user, a point mass at the palms.
 - V1 self-tests (Spine tab, or `npm run spine-test` in `web/`): net force and moment vs explicit sums (exact), the held load's moment (exact), foot-share invariance (exact), net force vs mass x centre-of-mass acceleration while moving (0.000%), muscle + passive balance at L5/S1 (within 1 N m), 0.03 ms per frame.
   Example values: standing 374 N (0.54 BW); stoop (pelvis 35 deg, lumbar 15 deg) 2,003 N; the same holding 10 kg 2,657 N.
-- Not yet: ranges (M2), bracing, intra-abdominal pressure, backrest support, neck. Central estimates only.
+- **Ranges (M2)**: each disc load comes with a sensitivity range: the frame is re-solved with one input changed at a time (trunk angle +/-5 deg, a placeholder until the pilot measures the camera's error; lumbar share of the bend 23.9-60 deg against the 41.6 mean, Esola et al. 1996; muscles braced at 10% of strength, upper side only; held load +/-10%) and the effects are combined root-sum-square, up and down separately. Not a confidence interval; about 15 ms per update, run 3-4 times a second.
+- **Lift Lab (M2)**: finds each lift (hands go down to a load and back up, relative to the standing carrying height), reads the technique from the knees at the bottom (squat >= 70 deg, stoop <= 45 deg), and logs peak L5/S1 compression with its range, shear, moment, time above 3,400 N, and trunk lean. Pick two lifts to compare: ratio of peaks, its spread over the same scenarios (common errors cancel), and the overlaid load curves. Demo performers: Lift: squat, Lift: stoop (10 kg box). CSV export.
+- Not yet: intra-abdominal pressure, backrest support, neck, side-by-side anatomy replay (M3). Central estimates are least-effort sharing; the range's bracing side shows how far co-contraction could raise them.
 
 ## Pilot measurement mode (knee-angle validation)
 

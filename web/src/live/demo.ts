@@ -8,7 +8,15 @@ import { modelHeight, type Frame } from './body';
  * camera tracker would give (plus a little tracking noise). The angles it was given are returned too,
  * so reconstruction error can be measured.
  */
-export type DemoMove = 'squat' | 'lunge' | 'jump' | 'protocol';
+export type DemoMove = 'squat' | 'lunge' | 'jump' | 'protocol' | 'liftSquat' | 'liftStoop';
+/** Lift demos (a box taken from the floor and put back): cycle length (s) and the bottom pose of each technique. */
+export const LIFT_T = 5.6;
+export const LIFT_POSE = {
+  // knees and hips bent, back near upright, arms hanging in front of the knees
+  liftSquat: { knee: 122, hip: 120, ankle: 30, tilt: 30, lumbar: 10, arm: 48 },
+  // knees nearly straight, trunk folded over, arms hanging to the floor
+  liftStoop: { knee: 16, hip: 92, ankle: 4, tilt: 60, lumbar: 34, arm: 92 },
+};
 /** The pilot protocol's holds: standing, half squat, deep squat, twice (the pilot-mode self-test). */
 export const PROTOCOL_HOLD_S = 6.0, PROTOCOL_LEVELS = [0, 0.52, 1, 0, 0.52, 1];
 
@@ -39,6 +47,13 @@ export class Demo {
       p.rot = [cave * d, cave * d * 0.6];
       p.tilt = 22 * d; p.lumbar = 10 * d;
       p.armFlex = [5 + 80 * d, 5 + 80 * d]; p.armAbd = [8 - 4 * d, 8 - 4 * d];
+    } else if (this.move === 'liftSquat' || this.move === 'liftStoop') {
+      // stand, lower to the box, hold, rise to standing with it, stand, repeat
+      const L = LIFT_POSE[this.move], u = (t % LIFT_T) / LIFT_T;
+      const d = u < 0.1 ? 0 : u < 0.4 ? ease((u - 0.1) / 0.3) : u < 0.48 ? 1 : u < 0.8 ? 1 - ease((u - 0.48) / 0.32) : 0;
+      p.knee = [L.knee * d, L.knee * d]; p.hip = [L.hip * d, L.hip * d]; p.ankle = [L.ankle * d, L.ankle * d];
+      p.tilt = L.tilt * d; p.lumbar = L.lumbar * d;
+      p.armFlex = [5 + (L.arm - 5) * d, 5 + (L.arm - 5) * d]; p.armAbd = [8 - 4 * d, 8 - 4 * d];
     } else if (this.move === 'protocol') {
       // 1.4 s to move into each level, then held still (with the tracking noise every frame carries)
       const k = Math.floor(t / PROTOCOL_HOLD_S), u = t - k * PROTOCOL_HOLD_S;

@@ -22,8 +22,9 @@
   <nav class="fb-controls">
     <div class="seg" id="move">
       <button data-move="squat" aria-pressed="true">Squat</button>
+      <button data-move="liftSquat">Lift: squat</button>
+      <button data-move="liftStoop">Lift: stoop</button>
       <button data-move="lunge">Lunge</button>
-      <button data-move="jump">Jump</button>
     </div>
     <button class="pill accent" id="btn-camera">Use my camera</button>
     <div class="seg" id="look">
@@ -41,6 +42,7 @@
   <aside class="fb-panel" id="panel">
     <nav class="fb-tabs" id="tabs">
       <button data-tab="spine" aria-selected="true">Spine</button>
+      <button data-tab="lifts">Lifts</button>
       <button data-tab="joints">Joints</button>
       <button data-tab="muscles">Muscles</button>
       <button data-tab="check">Self-check</button>
@@ -52,6 +54,7 @@
       <div class="fb-row"><span>L4/L5 compression<small>newtons, body weights</small></span><b>–</b><b></b></div>
       <p class="fb-small" style="margin-top:12px">Meanwhile the trunk flexion measured from your pose is in the Joints tab. Model estimate for research use; not a diagnostic measurement.</p>
     </div>
+    <div class="fb-pane" id="tab-lifts"></div>
     <div class="fb-pane" id="tab-joints">
       <div class="fb-cols"><span></span><b class="r">Right</b><b class="l">Left</b></div>
       <div id="rows"></div>

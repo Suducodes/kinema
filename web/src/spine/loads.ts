@@ -55,6 +55,10 @@ export class SpineLoads {
   /** Assumed maximum lumbar flexion for the passive curve (deg). */
   passiveMaxDeg = LUMBAR_FULL_DEG;
   passiveLever = PASSIVE_LEVER_M;
+  /** Scale on the lumbar flexion the passive curve sees (the lumbopelvic split uncertainty); 1 = the Esola mean. */
+  lumbarScale = 1;
+  /** Union of the muscles crossing either level. */
+  get crossing() { return [...new Set(this.levels.flatMap((l) => l.acts))]; }
   /** Lumbopelvic prior weight (same scale as the engine's priors) and whether it is on. */
   rhythmWeight = 0.15; useRhythm = true; usePassive = true;
   ms = 0;
@@ -132,7 +136,7 @@ export class SpineLoads {
       passive: (gen) => {
         const q = e.d.qpos as Float64Array, q0 = this.feQ0;
         this.lumbarDeg = -(q[this.feQ] - q0) * this.chainGain() * 180 / Math.PI;
-        this.passiveM = this.usePassive ? passiveFlexionMoment(this.lumbarDeg, this.passiveMaxDeg) : 0;
+        this.passiveM = this.usePassive ? passiveFlexionMoment(this.lumbarDeg * this.lumbarScale, this.passiveMaxDeg) : 0;
         // every level carries the same passive moment (in series): on each level's own dof when the levels are
         // balanced separately, else folded onto flex_extension
         if (e.unfold.size) for (const v of this.feDofs) gen[v] += this.passiveM;
@@ -203,6 +207,9 @@ export class SpineLoads {
     this.ms = performance.now() - t0;
     return this.out;
   }
+
+  /** Flexion per unit of flex_extension (for scenario nudges): degrees of trunk per radian of the coordinate. */
+  trunkPerRad() { return this.chainGain(); }
 
   /** Weight (N) of everything above a level, for checks. */
   weightAbove(level = 0) {

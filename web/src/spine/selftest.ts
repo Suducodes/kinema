@@ -1,6 +1,8 @@
 import type { FullBodyEngine } from '../fullbody/engine';
 import type { TwinMeta } from '../live/assets';
-import { Demo } from '../live/demo';
+import { Demo, LIFT_T, type DemoMove } from '../live/demo';
+import { Band } from './band';
+import { LiftLog, compareLifts, type Lift } from './lift';
 import { LandmarkSmoother } from '../live/filters';
 import type { SpineLoads } from './loads';
 import { lumbarFromTrunk } from './rhythm';
@@ -107,6 +109,37 @@ export function spineSelfTest(e: FullBodyEngine, s: SpineLoads, meta: TwinMeta) 
   add('Passive curve: moment at 10 / 20 / 41.6 deg lumbar flexion', [10, 20, 41.6].map((x) => passiveFlexionMoment(x, s.passiveMaxDeg).toFixed(1)).join(' / ') + ' N m', 'Watt et al. 2022 quartiles', null);
   add('Rhythm: lumbar flexion at 30 / 60 / 111 deg trunk lean', [30, 60, 111].map((x) => lumbarFromTrunk(x).toFixed(1)).join(' / ') + ' deg', '41.6 at 111 (Esola et al. 1996)', Math.abs(lumbarFromTrunk(111) - 41.6) < 1e-6);
   add('Disc-load computation time per frame', `${(msSum / Math.max(1, Math.round(6.8 * 30))).toFixed(3)} ms`, '< 1 ms', msSum / Math.round(6.8 * 30) < 1);
+
+  // (e) band and lift log on the two lift demos (10 kg box)
+  const band = new Band(s), log = new LiftLog(), got: Record<string, Lift[]> = {};
+  let bandChecked = false;
+  for (const move of ['liftSquat', 'liftStoop'] as DemoMove[]) {
+    const dm = new Demo(meta, move), sm2 = new LandmarkSmoother();
+    e.reset(); e.setPerson(1.75, 70); e.setHeldLoad(10); log.clear(); log.heightScale = 1;
+    for (let t = 0; t < LIFT_T * 3; t += 1 / 30) {
+      const f = sm2.apply(dm.frame(t).frame);
+      e.update({ world: f.world, visibility: f.visibility, lift: f.lift, t });
+      if (!e.calibrated && t > 0.4) e.calibrate();
+      const o = s.compute()[0];
+      const hand = ((['R', 'L'] as const).reduce((a, sd) => a + e.gripWorld(sd)[2], 0) / 2) * e.k;
+      log.update({ t, hand, knee: (e.angle('knee_angle_r') + e.angle('knee_angle_l')) / 2, trunk: s.trunkDeg, lumbar: s.lumbarDeg, c: o.compression, shear: o.shearAP, moment: o.moment }, 10, (force) => (force || !band.last ? band.compute(t) : band.last));
+      if (!bandChecked && s.trunkDeg > 25 && move === 'liftStoop') {
+        const before = s.out[0].compression, b = band.compute(t);
+        bandChecked = true;
+        add('Band: nominal inside the range, solution restored afterwards', `${b.l5c.lo.toFixed(0)} / ${b.l5c.nominal.toFixed(0)} / ${b.l5c.hi.toFixed(0)} N`, 'lo <= nominal <= hi, nominal unchanged', b.l5c.lo <= b.l5c.nominal && b.l5c.nominal <= b.l5c.hi && Math.abs(s.out[0].compression - before) < 1e-6);
+        add('Band: bracing only raises the load; trunk lean forward raises it', b.factors.map((x) => `${x.name} ${x.down.toFixed(0)}/+${x.up.toFixed(0)}`).join(', '), 'bracing down = 0; trunk angle spans both signs', b.factors.find((x) => x.name === 'bracing')!.down === 0 && b.factors.find((x) => x.name === 'trunk angle')!.up > 0 && b.factors.find((x) => x.name === 'trunk angle')!.down < 0);
+        add('Band: time for all scenarios', `${b.ms.toFixed(1)} ms`, 'reported (runs about 3-4 times a second)', null);
+      }
+    }
+    got[move] = [...log.lifts];
+  }
+  const sq = got.liftSquat.filter((l) => l.at > LIFT_T), st = got.liftStoop.filter((l) => l.at > LIFT_T);
+  add('Lift log: lifts found in 3 squat-lift and 3 stoop-lift cycles', `${got.liftSquat.length} / ${got.liftStoop.length}`, '3 / 3 (first cycle may be the calibration standing)', got.liftSquat.length >= 2 && got.liftStoop.length >= 2);
+  add('Lift log: technique read from the knees', `${sq[0]?.kind} (knee ${sq[0]?.kneeBottom.toFixed(0)}°) / ${st[0]?.kind} (knee ${st[0]?.kneeBottom.toFixed(0)}°)`, 'squat / stoop', sq[0]?.kind === 'squat' && st[0]?.kind === 'stoop');
+  if (sq[0] && st[0]) {
+    const c = compareLifts(sq[0], st[0]);
+    add('Compare: stoop vs squat peak L5/S1 compression', `${sq[0].peakC.toFixed(0)} -> ${st[0].peakC.toFixed(0)} N, x${c.ratio.toFixed(2)} (${c.lo.toFixed(2)}-${c.hi.toFixed(2)} over ${c.scenarios} scenarios)`, 'reported; stoop must be higher', c.ratio > 1);
+  }
 
   e.reset(); e.setPerson(keep.h, keep.m); e.setHeldLoad(keep.load, keep.hands); e.fixedShare = keep.share;
   return rows;
