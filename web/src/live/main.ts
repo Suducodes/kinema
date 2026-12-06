@@ -273,7 +273,7 @@ async function main() {
     cam.from.copy(stage.camera.position); cam.tf.copy(stage.controls.target); cam.to.copy(viewPos(v)); cam.k = 0;
     if (snap) { cam.k = 1; stage.camera.position.copy(cam.to); stage.controls.target.copy(target); }
   };
-  radios.view = (v) => goView(v);
+  radios.view = (v) => { if (cutaway.active) cutaway.look(v); else goView(v); };
   stage.controls.addEventListener('start', () => { cam.k = 1; userMoved = true; });
   stage.onResize = () => { if (!userMoved) goView(view, true); };
 
@@ -289,6 +289,7 @@ async function main() {
     userMoved = got; cam.k = 1;
     if (!got) goView(view, true);
     document.body.classList.toggle('cutaway', got);
+    if (got) mark('view', 'side');
     $('btn-cut').setAttribute('aria-pressed', String(got));
     mark('cut', String(got));
   };

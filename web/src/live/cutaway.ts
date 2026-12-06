@@ -57,6 +57,9 @@ export function createCutaway(d: CutawayDeps) {
   const saved = { pos: new THREE.Vector3(), target: new THREE.Vector3(), min: 0.8, max: 12, polar: Math.PI * 0.55, rotate: false };
   const c = new THREE.Vector3(), lat = new THREE.Vector3(), tmp = new THREE.Vector3(), centre = new THREE.Vector3();
   let seeded = false;
+  // the view the chips asked for: which side of the knee the camera swings to (null = leave the camera where the user put it)
+  let want: 'side' | 'front' | 'three' | null = null;
+  const dir = new THREE.Vector3(), off = new THREE.Vector3();
 
   const place = (snap: boolean, dt: number) => {
     if (!scene.kneeFrame(c, lat)) return;
@@ -71,6 +74,14 @@ export function createCutaway(d: CutawayDeps) {
       const k = 1 - Math.exp(-Math.max(dt, 0) / 0.12);
       tmp.copy(c).sub(ctl.target).multiplyScalar(k);
       ctl.target.add(tmp); cam.position.add(tmp);
+      if (want) {
+        // swing round the knee at the current distance
+        if (want === 'side') dir.copy(lat); else if (want === 'front') dir.set(0, 0, 1); else dir.copy(lat).add(tmp.set(0, 0, 1)).normalize();
+        off.copy(cam.position).sub(ctl.target);
+        const len = off.length(); off.normalize();
+        if (off.dot(dir) > 0.9995) want = null;
+        else { off.lerp(dir, 1 - Math.exp(-Math.max(dt, 0) / 0.15)).normalize(); cam.position.copy(ctl.target).addScaledVector(off, len); }
+      }
     }
   };
 
@@ -112,7 +123,7 @@ export function createCutaway(d: CutawayDeps) {
         const ctl = stage.controls;
         saved.pos.copy(stage.camera.position); saved.target.copy(ctl.target); saved.min = ctl.minDistance; saved.max = ctl.maxDistance; saved.polar = ctl.maxPolarAngle; saved.rotate = ctl.autoRotate;
         ctl.autoRotate = false; ctl.minDistance = 0.22; ctl.maxDistance = 3; ctl.maxPolarAngle = Math.PI;
-        active = true; seeded = false; root.hidden = false;
+        active = true; seeded = false; want = null; root.hidden = false;
         place(true, 0);
       } else {
         await scene.setCutaway(false);
@@ -121,6 +132,11 @@ export function createCutaway(d: CutawayDeps) {
         active = false; root.hidden = true;
       }
       return active;
+    },
+    /** The Front / Side / 3/4 / Orbit chips while cut open: swing round the knee instead of going back to the whole body. */
+    look(v: string) {
+      stage.controls.autoRotate = v === 'orbit';
+      want = v === 'front' ? 'front' : v === 'side' ? 'side' : v === 'three' ? 'three' : null;
     },
     /** Each frame, after the scene has been updated. */
     update(dt: number) {
