@@ -53,6 +53,12 @@ model balances them with joint springs); the synthetic jump is not ballistic, so
 Licences: MyoFullBody Apache-2.0 (NOTICE in web/public/fullbody), derived from OpenSim models including MoBL-ARMS
 (non-commercial use); MuJoCo Apache-2.0.
 
+Loading: the model files are shipped as one `pack.bin` (gzip; STL meshes stored as unique vertices + indices, byte-for-byte the same triangles), 2.7 MB instead of 10 MB. Rebuild it with `node web/scripts/pack_fullbody.mjs` after changing files in `web/public/fullbody/`; without it the loader falls back to the individual files.
+
+## Spine (spine.html, in development)
+
+Shell for KINEMA Spine: live lower-back disc load from one camera. Plan and milestones in `docs/SPINE_ARCHITECTURE.md`. The page currently reuses the full-body twin and shows no disc-load numbers yet.
+
 ## Pilot measurement mode (knee-angle validation)
 
 Opt-in screen in the Motion Twin (top bar **Pilot**, or the menu). It collects knee-angle validation data on a laptop webcam
