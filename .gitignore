@@ -47,3 +47,4 @@ vendor_fullbody/
 web/scripts/spine/.*.mjs
 .zanatomy/
 web/scripts/anatomy/.*.mjs
+web/scripts/.warp_test.mjs

@@ -198,13 +198,14 @@ export class Fx {
 
   /** Named joint centres of a (displayed) pose. */
   joints(seg: Record<string, SegPose>, ref: Record<string, THREE.Vector3>): J {
-    const at = (k: string, local: THREE.Vector3) => local.clone().multiplyScalar(seg[k].scale).applyQuaternion(seg[k].quat).add(seg[k].pos);
-    const j: J = { lumbar: seg.torso.pos.clone(), neck: seg.head.pos.clone(), headTop: at('head', ref.headTop), headC: at('head', ref.headCenter) };
+    const at = (k: string, local: THREE.Vector3) => { const v = local.clone().multiplyScalar(seg[k].scale).applyQuaternion(seg[k].quat).add(seg[k].pos); return seg[k].warp ? v.applyMatrix4(seg[k].warp!) : v; };
+    const o = (k: string) => at(k, new THREE.Vector3());
+    const j: J = { lumbar: o('torso'), neck: o('head'), headTop: at('head', ref.headTop), headC: at('head', ref.headCenter) };
     for (const s of SIDES) {
-      j[`hip_${s}`] = seg[`femur_${s}`].pos.clone(); j[`knee_${s}`] = seg[`tibia_${s}`].pos.clone();
+      j[`hip_${s}`] = o(`femur_${s}`); j[`knee_${s}`] = o(`tibia_${s}`);
       j[`ankle_${s}`] = at(`foot_${s}`, ref[`ankleF_${s}`]); j[`heel_${s}`] = at(`foot_${s}`, ref[`heel_${s}`]); j[`toe_${s}`] = at(`foot_${s}`, ref[`toe_${s}`]);
-      j[`shoulder_${s}`] = seg[`humerus_${s}`].pos.clone(); j[`elbow_${s}`] = seg[`forearm_${s}`].pos.clone(); j[`wrist_${s}`] = seg[`hand_${s}`].pos.clone();
-      j[`fingers_${s}`] = seg[`middle_d_${s}`].pos.clone();
+      j[`shoulder_${s}`] = o(`humerus_${s}`); j[`elbow_${s}`] = o(`forearm_${s}`); j[`wrist_${s}`] = o(`hand_${s}`);
+      j[`fingers_${s}`] = o(`middle_d_${s}`);
     }
     j.pelvisC = j.hip_R.clone().add(j.hip_L).multiplyScalar(0.5);
     return j;

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { FilesetResolver, HandLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision';
+import { FilesetResolver, HandLandmarker, PoseLandmarker, type MPMask } from '@mediapipe/tasks-vision';
 import { landmarkFilter } from './filters';
 import type { Frame, Side } from './body';
 
@@ -15,6 +15,8 @@ export interface Tracked {
   frame: Frame; image: { x: number; y: number; v: number }[]; quality: number;
   /** How well the feet are seen (0-1): below ~0.5 the person should step back. */
   feet: number;
+  /** Where the person is in the image (0-255, row by row from the top), while `setMasks` is on. */
+  mask: { data: Uint8Array<ArrayBuffer>; w: number; h: number } | null;
   /** Tracked hands in the image (for the overlay). */
   handImage: Partial<Record<Side, { x: number; y: number }[]>>;
 }
@@ -84,6 +86,14 @@ export class Tracker {
     this.reset();
   }
 
+  private masksOn = false;
+  /** Also cut the person out of the image (the X-ray mirror needs it; it costs some frame rate). */
+  setMasks(on: boolean) {
+    if (on === this.masksOn || !this.landmarker) return;
+    this.masksOn = on;
+    this.landmarker.setOptions({ outputSegmentationMasks: on }).catch((e) => { this.masksOn = false; console.error(e); });
+  }
+
   stop() { this.stream?.getTracks().forEach((t) => t.stop()); this.stream = null; }
 
   get running() { return !!this.stream; }
@@ -103,11 +113,13 @@ export class Tracker {
     this.bodyImg = Math.max(heel - image[0].y, 0.05);
   }
 
-  /** Track the newest video frame (null when the frame was already seen or nobody is in view). */
-  detect(video: HTMLVideoElement, tMs: number): Tracked | null | undefined {
+  /** Track the newest video frame (undefined when it was already seen, null when nobody is in view). `grab`: copies the new
+   * frame and returns the copy to track, so the caller can draw exactly the image the landmarks belong to. */
+  detect(video: HTMLVideoElement, tMs: number, grab?: () => HTMLCanvasElement): Tracked | null | undefined {
     if (!this.landmarker || video.readyState < 2 || video.currentTime === this.lastVideoTime) return undefined;
     this.lastVideoTime = video.currentTime;
-    const res = this.landmarker.detectForVideo(video, tMs);
+    const res = this.landmarker.detectForVideo(grab ? grab() : video, tMs);
+    const mask = this.readMask(res.segmentationMasks);
     const wl = res.worldLandmarks?.[0], il = res.landmarks?.[0];
     if (!wl || !il) return null;
     const t = tMs / 1000, raw = this.raw;
@@ -150,7 +162,18 @@ export class Tracker {
     const feet = [27, 28, 29, 30].reduce((a, i) => a + vis[i], 0) / 4;
     const handImage: Tracked['handImage'] = {};
     for (const s of ['R', 'L'] as Side[]) if (hands[s]) handImage[s] = this.handSeen[s]!.img;
-    return { frame: { world, visibility: vis, lift, t, hands }, image, quality, feet, handImage };
+    return { frame: { world, visibility: vis, lift, t, hands }, image, mask, quality, feet, handImage };
+  }
+
+  private maskData = new Uint8Array(0);
+  /** The first person's mask at half size (the model makes it at 256 px, so nothing is lost). */
+  private readMask(masks?: MPMask[]): Tracked['mask'] {
+    if (!masks?.length) return null;
+    const m = masks[0], src = m.getAsFloat32Array(), w = m.width >> 1, h = m.height >> 1, W = m.width;
+    if (this.maskData.length !== w * h) this.maskData = new Uint8Array(w * h);
+    for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o++) this.maskData[o] = src[2 * y * W + 2 * x] * 255;
+    masks.forEach((x) => x.close());
+    return { data: this.maskData as Uint8Array<ArrayBuffer>, w, h };
   }
 
   /** Hands: each detected hand goes to the body side whose pose wrist is nearest in the image. */

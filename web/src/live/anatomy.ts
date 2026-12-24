@@ -27,6 +27,7 @@ export function liveSource(meta: TwinMeta, seg: () => Record<string, SegPose>): 
         const p = S[order[b]];
         if (!p) { out.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], 12 * b); continue; }
         M.compose(p.pos, p.quat, sc.setScalar(p.scale));
+        if (p.warp) M.premultiply(p.warp);
         const e = M.elements;
         out[12 * b] = e[0]; out[12 * b + 1] = e[4]; out[12 * b + 2] = e[8]; out[12 * b + 3] = e[12];
         out[12 * b + 4] = e[1]; out[12 * b + 5] = e[5]; out[12 * b + 6] = e[9]; out[12 * b + 7] = e[13];
@@ -38,6 +39,7 @@ export function liveSource(meta: TwinMeta, seg: () => Record<string, SegPose>): 
       for (let i = 0; i < route.length; i++) {
         const p = S[route[i].key];
         v.copy(route[i].local).multiplyScalar(p.scale).applyQuaternion(p.quat).add(p.pos);
+        if (p.warp) v.applyMatrix4(p.warp);
         out[3 * i] = v.x; out[3 * i + 1] = v.y; out[3 * i + 2] = v.z;
       }
       return route.length;

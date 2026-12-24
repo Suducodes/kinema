@@ -26,7 +26,7 @@ A webcam drives the full-body Lenhart 2015 OpenSim skeleton with 88 leg muscles,
 4. 3D Newton-Euler inverse dynamics up each leg; static optimisation (sum of squared activations) across 44 muscles per leg with OpenSim moment arms. The quadriceps' leverage through the patella comes from a solved OpenSim JAM knee-bending run (0-130 deg).
 5. Coach (reps, depth, knee valgus, unevenness, tempo, landing softness), X-ray, record and CSV export, a demo performer, and a built-in self-check against known truth.
 
-Hands: MediaPipe Hand Landmarker aims the model's own 15 finger bones per hand; the radius rolls over the ulna about the radioulnar axis (pronation/supination) and wrist angles are measured. A Visuals panel switches optional layers: muscle firing, deep muscles, hologram skin, load paths, angle arcs, motion trails, foot pressure, X-ray mirror (twin over the live video) and bullet-time replay.
+Hands: MediaPipe Hand Landmarker aims the model's own 15 finger bones per hand; the radius rolls over the ulna about the radioulnar axis (pronation/supination) and wrist angles are measured. A Visuals panel switches optional layers: muscle firing, deep muscles, hologram skin, load paths, angle arcs, motion trails, foot pressure, X-ray mirror (the anatomy drawn inside the person's own outline in the live video, each limb fitted to the tracked joints; check the fit maths with `npm run warp-test`) and bullet-time replay.
 
 It installs as an app (web manifest + service worker; works offline once loaded): portrait camera view with auto-framing, a skeleton-only mode, phone layouts with front/back camera, and the whole skeleton scaled by one factor from the user's height.
 

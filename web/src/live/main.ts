@@ -11,6 +11,7 @@ import { Demo, type DemoMove } from './demo';
 import { Tracker, type Facing, type Tracked } from './pose';
 import { Strip } from './strip';
 import { createCutaway } from './cutaway';
+import { centreOnOutline, type ImagePoint, type Mask } from './warp';
 import { LandmarkSmoother } from './filters';
 import { FX_DEFAULT, type FxFlags } from './fx';
 import type { SegPose } from './body';
@@ -284,6 +285,7 @@ async function main() {
     quality: () => (source === 'camera' ? Math.min(quality, feet < 0.5 ? 0.5 : 1) : null),
   });
   const setCut = async (on: boolean) => {
+    if (on && fx.mirror) { fx.mirror = false; applyFx(); }
     const got = await cutaway.set(on);
     if (on && !got) { toast('The anatomy is still loading. Try again in a moment.'); return; }
     userMoved = got; cam.k = 1;
@@ -457,7 +459,7 @@ async function main() {
   const applyFx = () => {
     fxInputs.forEach((i) => (i.checked = fx[i.dataset.fx as keyof FxFlags]));
     scene.setFlags(fx);
-    tracker.handsOn = fx.hands && source === 'camera';
+    tracker.handsOn = fx.hands && source === 'camera' && !fx.mirror;   // the mirror needs the frame time more than fingers
     if (tracker.handsOn) tracker.loadHands().catch((e) => { console.error(e); fx.hands = false; applyFx(); toast('The hand model could not load, so hand tracking is off.'); });
     setMirrorView(fx.mirror && source === 'camera');
     if (!fx.trails) scene.fx.clearTrails();
@@ -494,20 +496,28 @@ async function main() {
   };
 
   // X-ray mirror: the twin drawn over the live video, fitted to the person every frame
-  let mirrorOn = false, prevLook: Look = 'muscles';
+  let mirrorOn = false, prevLook: Look = 'muscles', mirrorImg: ImagePoint[] | null = null;
   const fit = { k: 0, cx: 0, cy: 0 };
   const setMirrorView = (on: boolean) => {
     if (on === mirrorOn) return;
-    mirrorOn = on;
+    if (on && cutaway.active) void setCut(false);
+    mirrorOn = on; mirrorImg = null;
     document.body.classList.toggle('mirror-on', on);
-    scene.setMirror(on ? video : null);
+    scene.setMirror(on); tracker.setMasks(on);
     fit.k = 0;
-    if (on) { prevLook = scene.look; setLook('xray'); } else { setLook(prevLook); goView(view, true); }
+    if (on) { prevLook = scene.look; setLook('muscles'); } else { setLook(prevLook); goView(view, true); }
   };
   const MIRROR_PAIRS: [number, string][] = [[12, 'shoulder_R'], [11, 'shoulder_L'], [14, 'elbow_R'], [13, 'elbow_L'], [16, 'wrist_R'], [15, 'wrist_L'],
     [24, 'hip_R'], [23, 'hip_L'], [26, 'knee_R'], [25, 'knee_L'], [28, 'ankle_R'], [27, 'ankle_L']];
   /** Least squares for image pixel = (cx + k X, cy - k Y) over the joints seen well. */
-  const fitMirror = (img: { x: number; y: number; v: number }[]) => {
+  const fitMirror = (raw: ImagePoint[], mask: Mask | null) => {
+    if (mask && fit.k) raw = centreOnOutline(raw, mask, video.videoWidth, video.videoHeight, fit.k);
+    // hold still points steady, follow moving ones at once: the anatomy is drawn on this very frame, so lag would show
+    const img = mirrorImg = raw.map((p, i) => {
+      const q = mirrorImg?.[i]; if (!q) return { ...p };
+      const a = Math.min(0.3 + Math.hypot(p.x - q.x, p.y - q.y) * 60, 1);
+      return { x: q.x + (p.x - q.x) * a, y: q.y + (p.y - q.y) * a, v: q.v + (p.v - q.v) * 0.3 };
+    });
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw) return;
     const P = MIRROR_PAIRS.filter(([i, k]) => img[i].v > 0.6 && body.pts[k]).map(([i, k]) => [img[i].x * vw, img[i].y * vh, body.pts[k].x, body.pts[k].y]);
@@ -604,21 +614,22 @@ async function main() {
       if (source === 'demo') { demoT += dt; process(smoother.apply(demo.frame(demoT).frame)); }
       else {
         const now = performance.now();
-        const tr = tracker.detect(video, now);
+        const tr = tracker.detect(video, now, mirrorOn ? () => scene.grabMirror(video) : undefined);
+        if (mirrorOn && tr !== undefined) scene.setMirrorMask(tr?.mask ?? null);
         if (tr) {
           lastImage = tr.image; quality = tr.quality; feet = tr.feet; lastSeen = now / 1000;
           process(tr.frame); follow(tr.image); frameVideo();
           pilotHook?.(tr);
-          if (mirrorOn) fitMirror(tr.image);
+          if (mirrorOn) fitMirror(tr.image, tr.mask);
           drawOverlay(overlay, tr.image, coverOffsets(overlay.clientWidth, overlay.clientHeight), tr.handImage);
         } else if (tr === null) overlay.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
       }
     }
-    if (replay) playReplay(dt); else scene.update(body, phys, showForces, dt);
-    if (mirrorOn && fit.k) {
+    if (mirrorOn && fit.k && mirrorImg) {
       const el = stage.renderer.domElement;
-      scene.fitMirror(fit, video.videoWidth, video.videoHeight, el.clientWidth / Math.max(el.clientHeight, 1), body.pts.com.x);
+      scene.fitMirror(fit, video.videoWidth, video.videoHeight, el.clientWidth / Math.max(el.clientHeight, 1), crop.x, mirrorImg);
     }
+    if (replay) playReplay(dt); else scene.update(body, phys, showForces, dt);
     if (fx.arcs && !cutaway.active) placeLabels();
     cutaway.update(dt);
     if (cam.k < 1 && !replay) {

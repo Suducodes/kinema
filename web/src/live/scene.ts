@@ -7,6 +7,8 @@ import type { Physics } from './physics';
 import { Fx, type FxFlags } from './fx';
 import { AnatomyView } from '../spine/anatomy';
 import { liveSource } from './anatomy';
+import { GlassSkin } from './glass';
+import { warpToImage, type ImagePoint } from './warp';
 
 /**
  * The live lab: the twin's bones (OpenSim meshes) placed every frame, 88 muscles as anatomical bellies
@@ -107,6 +109,7 @@ class Muscle {
     this.route.forEach(([seg, local], k) => {
       const p = view.seg[seg];
       this.raw[k].copy(local).multiplyScalar(p.scale).applyQuaternion(p.quat).add(p.pos);
+      if (p.warp) this.raw[k].applyMatrix4(p.warp);
       if (k) total += this.raw[k].distanceTo(this.raw[k - 1]);
     });
     if (!this.rest) this.rest = total / scale;
@@ -218,8 +221,10 @@ export class LiveScene {
   private readonly comShown = new THREE.Vector3();
   private snapNext = true;
   private time = 0;
-  // X-ray mirror: the live video behind the twin, seen through an orthographic camera fitted to the person
-  private video: THREE.Mesh | null = null;
+  // X-ray mirror: the twin inside the person's outline in the live video, through an orthographic camera fitted to the person
+  private video: GlassSkin | null = null;
+  /** Pose landmarks in the twin's plane (m): the shown pose is warped onto them, limb by limb. */
+  private imageJoints: ImagePoint[] | null = null;
   readonly mirrorCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 60);
 
   constructor(private readonly stage: Stage, private readonly twin: Twin, labels: HTMLElement) {
@@ -234,6 +239,7 @@ export class LiveScene {
 
     for (const [name, g] of twin.geometry) {
       const m = new THREE.Mesh(g, BONE);
+      m.matrixAutoUpdate = false; m.frustumCulled = false;
       this.bones.set(name, m);
       this.root.add(m);
     }
@@ -293,7 +299,7 @@ export class LiveScene {
     const an = !!this.anatomy?.ready, cut = this.cutaway;
     for (const mu of this.muscles) mu.mesh.visible = !an && this.look !== 'bones' && (this.showDeep || !mu.deep);
     for (const [name, m] of this.bones) m.visible = !cut && !(an && this.anatomy!.boneBodyNames.has(name));
-    this.com.visible = this.comLine.visible = this.comDot.visible = this.support.visible = !cut;
+    this.com.visible = this.comLine.visible = this.comDot.visible = this.support.visible = !cut && !this.video;
     this.fx.suppress = cut;
   }
 
@@ -333,39 +339,39 @@ export class LiveScene {
   /** Jump straight to the next pose (new source, seek). */
   snap() { this.snapNext = true; }
 
-  /** X-ray mirror on (with the camera's video element) or off. */
-  setMirror(video: HTMLVideoElement | null) {
-    const on = !!video;
+  /** X-ray mirror on or off. */
+  setMirror(on: boolean) {
     this.floorMesh.visible = !on; this.dome.visible = !on;
     this.stage.scene.fog = on ? null : new THREE.FogExp2(this.bg.getHex(), 0.06);
     this.stage.scene.background = on ? new THREE.Color(0, 0, 0) : this.bg;
-    if (this.video) { this.stage.scene.remove(this.video); ((this.video.material as THREE.MeshBasicMaterial).map as THREE.Texture).dispose(); this.video = null; }
-    if (video) {
-      const tex = new THREE.VideoTexture(video); tex.colorSpace = THREE.SRGBColorSpace;
-      this.video = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, depthWrite: false, fog: false }));
-      this.video.renderOrder = -10;
-      (this.video.material as THREE.MeshBasicMaterial).color.setScalar(0.62);   // dimmed so the twin reads on top
-      this.stage.scene.add(this.video);
-    }
+    if (this.video) { this.stage.scene.remove(this.video.group); this.video.dispose(); this.video = null; }
+    if (on) { this.video = new GlassSkin(); this.stage.scene.add(this.video.group); }
+    else { this.imageJoints = null; for (const p of Object.values(this.shown.seg)) p.warp = undefined; }
+    this.applyVisibility();
     this.stage.override = on ? this.mirrorCam : null;
     this.stage.controls.enabled = !on;
   }
 
+  /** Copy the camera's newest frame for the mirror to draw; the tracker reads this same copy, so video and anatomy never slip. */
+  readonly grabMirror = (video: HTMLVideoElement) => this.video!.grab(video);
+  /** Where the person is in the grabbed frame (null: nobody, so the plain video shows). */
+  setMirrorMask(mask: { data: Uint8Array<ArrayBuffer>; w: number; h: number } | null) { this.video?.setMask(mask); }
+
   /**
-   * Fit the mirror: image pixel (px, py) = (cx + k X, cy - k Y) for twin point (X, Y), from the tracked
-   * image points against the twin's joints (least squares). The video plane is laid out in twin units
-   * behind the body and the orthographic camera covers the stage with it, centred on the person.
+   * Fit the mirror (call before `update`): image pixel (px, py) = (cx + k X, cy - k Y) for twin point (X, Y), from the
+   * tracked image points against the twin's joints (least squares). The video is laid out in twin units around the body and
+   * the orthographic camera covers the stage with it, centred on image column `focus` (0-1). `img`: the landmarks (0-1).
    */
-  fitMirror(fit: { k: number; cx: number; cy: number }, vw: number, vh: number, aspect: number, focusX: number) {
+  fitMirror(fit: { k: number; cx: number; cy: number }, vw: number, vh: number, aspect: number, focus: number, img: ImagePoint[]) {
     if (!this.video) return;
     const { k, cx, cy } = fit;
     const x0 = -cx / k, x1 = (vw - cx) / k, y0 = (cy - vh) / k, y1 = cy / k;
-    this.video.position.set((x0 + x1) / 2, (y0 + y1) / 2, -4);
-    this.video.scale.set(x1 - x0, y1 - y0, 1);
+    this.video.place(x0, x1, y0, y1);
+    this.imageJoints = img.map((p) => ({ x: (p.x * vw - cx) / k, y: (cy - p.y * vh) / k, v: p.v }));
     const pw = x1 - x0, ph = y1 - y0;
     let vwid: number, vhei: number;
     if (pw / ph > aspect) { vhei = ph; vwid = vhei * aspect; } else { vwid = pw; vhei = vwid / aspect; }
-    const mx = Math.min(Math.max(focusX, x0 + vwid / 2), x1 - vwid / 2), my = (y0 + y1) / 2;
+    const mx = Math.min(Math.max(x0 + focus * pw, x0 + vwid / 2), x1 - vwid / 2), my = (y0 + y1) / 2;
     const c = this.mirrorCam;
     c.left = -vwid / 2; c.right = vwid / 2; c.top = vhei / 2; c.bottom = -vhei / 2;
     c.position.set(mx, my, 10); c.lookAt(mx, my, 0); c.updateProjectionMatrix();
@@ -383,10 +389,15 @@ export class LiveScene {
     if (a >= 1) this.comShown.copy(body.pts.com); else this.comShown.lerp(body.pts.com, a);
     this.snapNext = false;
     const seg = this.shown.seg;
+    if (this.imageJoints) {
+      for (const p of Object.values(seg)) p.warp = undefined;
+      warpToImage(seg, this.fx.joints(seg, body.ref), this.imageJoints);
+    }
     for (const [name, mesh] of this.bones) {
       const p = seg[name];
       if (!p) continue;
-      mesh.position.copy(p.pos); mesh.quaternion.copy(p.quat); mesh.scale.setScalar(p.scale);
+      mesh.matrix.compose(p.pos, p.quat, new THREE.Vector3().setScalar(p.scale));
+      if (p.warp) mesh.matrix.premultiply(p.warp);
     }
     const J = this.fx.joints(seg, body.ref);
     const names = this.twin.meta.muscles.names;
@@ -405,7 +416,7 @@ export class LiveScene {
       mu.colour(act, this.look);
     }
     for (const s of SIDES) this.arrows[s].set(phys.res[s].cop.clone().setY(0.003), showForces ? phys.res[s].grf : new THREE.Vector3(), 0.55 / phys.bodyWeight);
-    if (this.cutaway) for (const s of SIDES) this.arrows[s].group.visible = false;
+    if (this.cutaway || this.video) for (const s of SIDES) this.arrows[s].group.visible = false;
     const c = this.comShown;
     this.com.position.copy(c);
     const lp = this.comLine.geometry.attributes.position as THREE.BufferAttribute;

@@ -27,7 +27,8 @@ export interface Frame {
   hands?: Partial<Record<Side, THREE.Vector3[]>>;
 }
 
-export interface SegPose { pos: THREE.Vector3; quat: THREE.Quaternion; scale: number }
+/** `warp`: applied after the pose, for display only (the X-ray mirror fits each segment to the person in the image). */
+export interface SegPose { pos: THREE.Vector3; quat: THREE.Quaternion; scale: number; warp?: THREE.Matrix4 }
 
 export interface Angles {
   hip_flex: number; hip_add: number; hip_rot: number; knee_flex: number; ankle_flex: number;
