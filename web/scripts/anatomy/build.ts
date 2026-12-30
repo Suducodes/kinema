@@ -367,10 +367,39 @@ const RIGW = [0, 1].map((L) => { const f = `${MSRC}/rig_lod${L}_w.bin`; if (TWIN
 function rigAllow(zname: string, hasActs: boolean): RegExp {
   const sd = zname.endsWith('.l') ? 'L' : 'R';
   if (hasActs || LIMB_MUSCLE.test(zname)) return new RegExp(`^(pelvis|(femur|tibia|foot)_${sd})$`);
-  if (ARMLIKE.test(zname)) return new RegExp(`^(torso|${/latissimus/i.test(zname) ? 'pelvis|' : ''}(humerus|forearm|radius|hand|(thumb|index|middle|ring|little)_[pmd])_${sd})$`);
+  if (/pectoralis minor/i.test(zname)) return /^torso$/;   // ribs to shoulder blade: never on the arm
+  if (ARMLIKE.test(zname)) return new RegExp(`^(torso|(humerus|forearm|radius|hand|(thumb|index|middle|ring|little)_[pmd])_${sd})$`);
   if (/masseter|temporalis|pterygoid/i.test(zname)) return /^head$/;
   if (/sternocleido|scalen|splenius|longus colli|capitis/i.test(zname)) return /^(torso|head)$/;
   return /^(pelvis|torso|head)$/;
+}
+// ---- muscles that cross the shoulder (live twin) ----
+// Skinned to the arm by weights alone, a vertex far from the joint swings with the arm: the latissimus opened like a wing. A muscle is pulled at
+// its tendon instead: it stays on one bone and only shares, fading with distance, the travel of its attachment point on the other. Each pull is
+// one extra matrix at run time: `from`'s motion, carried along by how far `at` moved with `to` (indices from md.bodies.length on).
+// The deltoid caps the joint instead: its middle turns half as far as the arm about the shoulder (`axis`: along the arm at rest), so it stays round.
+type Pull = { from: number; to: number; at: V3; axis?: V3 };
+type Cross = { arm: boolean; end: 'near' | 'low' | 'high'; fade: number; rigid: number };   // arm: lies on the arm, pulled by the trunk
+const CAP = /deltoid/i;
+const pulls: Pull[][] = [[], []];
+function crosses(zname: string): Cross | null {
+  if (TWIN !== 'live') return null;
+  if (/latissimus/i.test(zname)) return { arm: false, end: 'near', fade: 0.24, rigid: 0.035 };
+  if (/pectoralis major|^Teres|spinatus|subscapularis/i.test(zname)) return { arm: false, end: 'near', fade: 0.17, rigid: 0.03 };
+  if (CAP.test(zname)) return { arm: false, end: 'low', fade: 0, rigid: 0 };   // weighted between its two ends below
+  if (/biceps brachii|Long head of triceps|coracobrachialis/i.test(zname)) return { arm: true, end: 'high', fade: 0.12, rigid: 0.02 };
+  return null;
+}
+const ramp = (x: number) => { const t = Math.min(Math.max(x, 0), 1); return t * t * (3 - 2 * t); };
+const bonePts = new Map<string, V3[]>();
+const bonePtsOf = (body: string) => { let P = bonePts.get(body); if (!P) { P = []; for (const b of zShow.get(body)!) for (let v = 0; v < b.pos.length; v += 3) P.push(apply(fitZ2M.get(body)!, b.pos, v)); bonePts.set(body, P); } return P; };
+/** The vertices of a muscle's end on the bone it is pulled by. */
+function attachment(P: number[], v0: number, nv: number, c: Cross, to: string): V3[] {
+  const V = Array.from({ length: nv }, (_, v) => P.slice(3 * (v0 + v), 3 * (v0 + v) + 3) as V3);
+  const B = c.end === 'near' ? bonePtsOf(to) : [];
+  const d = V.map((p) => c.end === 'low' ? p[1] : c.end === 'high' ? -p[1] : Math.min(...B.map((b) => Math.hypot(b[0] - p[0], b[1] - p[1], b[2] - p[2]))));
+  const lim = Math.min(...d) + (c.end === 'near' ? 0.005 : 0.012);
+  return V.filter((_, v) => d[v] < lim);
 }
 const t0 = Date.now();
 let unmappedNames: string[] = [];
@@ -385,6 +414,11 @@ for (const m of ex.muscles) {
     for (let v = 0; v < nv; v++) D.pos.push(...relayFinger(warp(g.pos[3 * v], g.pos[3 * v + 1], g.pos[3 * v + 2]), m.name));
     for (const i of g.idx) D.idx.push(i);
     const N = normalsOf(D.pos, g.idx, v0, nv);
+    const cr = crosses(m.name), arm = bodyIx.get(`humerus_${m.name.endsWith('.l') ? 'L' : 'R'}`)!, trunk = bodyIx.get('torso')!;
+    const from = cr?.arm ? arm : trunk, to = cr?.arm ? trunk : arm, att = cr ? attachment(D.pos, v0, nv, cr, md.bodies[to].name) : [];
+    const cap = CAP.test(m.name) && cr ? attachment(D.pos, v0, nv, { ...cr, end: 'near' }, 'torso') : null;
+    if (cap) { const S = md.bodies[arm].pos as V3; pulls[L].push({ from, to, at: S, axis: unitV(subV(md.bodies[bodyIx.get(`forearm_${m.name.endsWith('.l') ? 'L' : 'R'}`)!].pos as V3, S)) }); }
+    else if (cr) pulls[L].push({ from, to, at: [0, 1, 2].map((a) => att.reduce((q, p) => q + p[a], 0) / att.length) as V3 });
     for (let v = 0; v < nv; v++) {
       const x = D.pos[3 * (v0 + v)], y = D.pos[3 * (v0 + v) + 1], z = D.pos[3 * (v0 + v) + 2];
       D.nrm.push(N[3 * v], N[3 * v + 1], N[3 * v + 2]); D.fl.push(flag);
@@ -408,10 +442,18 @@ for (const m of ex.muscles) {
         D.k1.push(0xffff); D.k2.push(0xffff); D.u1.push(0); D.u2.push(0); D.w.push(0); D.b1.push(nb.b1); D.b2.push(nb.b2); D.al.push(nb.al);
       }
       {   // four-bone skin weights from the Blender rig, masked; vertices the rig cannot place keep the two-body blend
-        const R = RIGW[L]; const allow = rigAllow(m.name, acts.length > 0 && own.length > 0);
+        const R = RIGW[L]; let allow = rigAllow(m.name, acts.length > 0 && own.length > 0);
+        if (cr) allow = cr.arm ? new RegExp(`^(humerus|forearm|radius)_${m.name.endsWith('.l') ? 'L' : 'R'}$`) : /^(torso|pelvis)$/;
         const ids = [0, 0, 0, 0], ws = [0, 0, 0, 0]; let tot = 0;
         if (R) for (let k = 0; k < 4; k++) { const bi = R.i[4 * (v0 + v) + k], wk = R.w[4 * (v0 + v) + k]; if (wk > 0 && allow.test(md.bodies[bi].name)) { ids[k] = bi; ws[k] = wk; tot += wk; } }
         if (!R || tot < 0.35) { const nb = nearBodies(x, y, z, m.name, allow, 9e-4); ids[0] = nb.b1; ids[1] = nb.b2; ws[0] = 1 - nb.al; ws[1] = nb.al; ws[2] = ws[3] = 0; tot = 1; }
+        if (cr) {
+          const gap = (Q: V3[]) => Math.min(...Q.map((p) => Math.hypot(p[0] - x, p[1] - y, p[2] - z)));
+          const d = gap(att), t = cap ? gap(cap) / (gap(cap) + d) : 0;
+          const pull = cap ? Math.min(2 * t, 1) : 1 - ramp(d / cr.fade), fast = cap ? Math.max(2 * t - 1, 0) : 1 - ramp(d / cr.rigid);
+          const [i, j] = [0, 1, 2, 3].sort((a, b) => ws[b] - ws[a]), own2 = (1 - pull) / (ws[i] + ws[j]), a = ids[i], b = ids[j], wa = ws[i] * own2, wb = ws[j] * own2;
+          ids.splice(0, 4, a, b, md.bodies.length + pulls[L].length - 1, to); ws.splice(0, 4, wa, wb, pull * (1 - fast), pull * fast); tot = 1;
+        }
         for (let k = 0; k < 4; k++) { D.sb.push(ids[k]); D.sw.push(ws[k] / tot); }
       }
     }
@@ -541,7 +583,7 @@ lods.forEach((D, L) => {
   w.add('b', Uint8Array.from(D.b1.flatMap((b, i) => [b, D.b2[i], Math.round(D.al[i] * 255), D.fl[i]])));
   // indices local to each muscle (uint16), offsets in ranges
   w.add('idx', Uint16Array.from(D.idx)); w.add('ranges', Uint32Array.from(D.ranges));
-  sizes.push(`lod${L}: ${D.pos.length / 3} verts, ${D.idx.length / 3} tris, ${(w.write(`${OUT}/muscles_lod${L}.bin`, { box: BOX, muscles: muscles.map((m) => m.name) }) / 1e6).toFixed(2)} MB`);
+  sizes.push(`lod${L}: ${D.pos.length / 3} verts, ${D.idx.length / 3} tris, ${(w.write(`${OUT}/muscles_lod${L}.bin`, { box: BOX, muscles: muscles.map((m) => m.name), pulls: pulls[L] }) / 1e6).toFixed(2)} MB`);
 });
 {
   const w = new Writer();

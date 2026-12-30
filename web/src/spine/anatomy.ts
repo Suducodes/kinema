@@ -107,7 +107,10 @@ export class AnatomyView {
   readonly boneBodies = new Set<number>();          // bodies drawn with Z-Anatomy bones (hide the model's own there)
   private ns = 16; private nu = 0; private nbody = 0;
   private bodyNeutralInv = new Float32Array(0);     // per body: 3x4 inverse of the neutral transform
-  private bodyM = new Float32Array(0);              // per body: current * neutral^-1, 3x4 row-major
+  private bodyM = new Float32Array(0);              // per body, then per pull: current * neutral^-1, 3x4 row-major
+  /** Tendon pulls (scripts/anatomy/build.ts): move with `from`, carried along by the travel of the point `at` on `to`; with `axis`, turned half as far as `to` about the joint `at`. */
+  private pulls: { from: number; to: number; at: number[]; axis?: number[] }[] = [];
+  private half = { F: new THREE.Matrix3(), T: new THREE.Matrix3(), R: new THREE.Matrix4(), q: new THREE.Quaternion(), a: new THREE.Vector3(), d: new THREE.Vector3() };
   private bodyTex!: THREE.DataTexture; private pathTex!: THREE.DataTexture;
   private pathP0: Float32Array<ArrayBufferLike> = new Float32Array(0); private pathBa: Uint8Array<ArrayBufferLike> = new Uint8Array(0); private pathBb: Uint8Array<ArrayBufferLike> = new Uint8Array(0); private pathAl: Float32Array<ArrayBufferLike> = new Float32Array(0); private pathL: Float32Array<ArrayBufferLike> = new Float32Array(0);
   private muscles!: THREE.Mesh; private mat!: THREE.MeshPhysicalMaterial; private glass!: THREE.ShaderMaterial;
@@ -156,7 +159,9 @@ export class AnatomyView {
     this.worldM = new Float32Array(12 * this.nbody);
     this.pathP0 = sh.get<Float32Array>('pathP'); this.pathBa = sh.get<Uint8Array>('pathBa'); this.pathBb = sh.get<Uint8Array>('pathBb'); this.pathAl = sh.get<Float32Array>('pathAl'); this.pathL = sh.get<Float32Array>('pathL');
     const bn = sh.get<Float32Array>('bodyNeutral');
-    this.bodyNeutralInv = new Float32Array(12 * this.nbody); this.bodyM = new Float32Array(12 * this.nbody);
+    this.bodyNeutralInv = new Float32Array(12 * this.nbody); this.pulls = (ml.head.pulls as typeof this.pulls | undefined) ?? [];
+    const rows = this.nbody + this.pulls.length;
+    this.bodyM = new Float32Array(12 * rows);
     for (let b = 0; b < this.nbody; b++) {
       const p = bn.subarray(12 * b, 12 * b + 3), R = bn.subarray(12 * b + 3, 12 * b + 12), o = this.bodyNeutralInv.subarray(12 * b, 12 * b + 12);
       // inverse of [R p] (R may carry a scale): [R^-1, -R^-1 p]
@@ -166,7 +171,7 @@ export class AnatomyView {
       for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) o[4 * i + j] = I[3 * i + j]; o[4 * i + 3] = -(I[3 * i] * p[0] + I[3 * i + 1] * p[1] + I[3 * i + 2] * p[2]); }
     }
     // textures
-    this.bodyTex = new THREE.DataTexture(this.bodyData = new Float32Array(4 * 3 * this.nbody), 3, this.nbody, THREE.RGBAFormat, THREE.FloatType);
+    this.bodyTex = new THREE.DataTexture(this.bodyData = new Float32Array(4 * 3 * rows), 3, rows, THREE.RGBAFormat, THREE.FloatType);
     this.pathTex = new THREE.DataTexture(this.pathData = new Float32Array(4 * 2 * this.ns * this.nu), 2 * this.ns, this.nu, THREE.RGBAFormat, THREE.FloatType);
     for (const t of [this.bodyTex, this.pathTex]) { t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.needsUpdate = true; }
     this.buildMuscles(ml, H.box, lod);
@@ -459,6 +464,28 @@ export class AnatomyView {
         M[w + 4 * i + 3] += W[w + 4 * i + 3];
       }
     }
+    this.pulls.forEach(({ from, to, at, axis }, k) => {
+      const f = 12 * from, t = 12 * to, o = 12 * (this.nbody + k);
+      if (axis) {
+        const { F, T, R, q, a, d } = this.half;
+        F.set(M[f], M[f + 1], M[f + 2], M[f + 4], M[f + 5], M[f + 6], M[f + 8], M[f + 9], M[f + 10]);
+        T.set(M[t], M[t + 1], M[t + 2], M[t + 4], M[t + 5], M[t + 6], M[t + 8], M[t + 9], M[t + 10]);
+        a.fromArray(axis); d.copy(a).applyMatrix3(T).applyMatrix3(F.clone().invert()).normalize();   // the arm's direction now, seen from the trunk
+        const up = 1 - a.dot(d);   // straight up, half-way is undefined: lean it outward and a little forward
+        d.add(a); d.x += 0.2 * up * Math.sign(at[0]); d.z += 0.07 * up;
+        R.makeRotationFromQuaternion(q.setFromUnitVectors(a, d.normalize()));
+        T.setFromMatrix4(R).premultiply(F);
+        const e = T.elements, short = -0.3 * up;   // and it shortens along the arm as the arm rises
+        for (let i = 0; i < 3; i++) { const g = short * (e[i] * a.x + e[3 + i] * a.y + e[6 + i] * a.z); e[i] += g * a.x; e[3 + i] += g * a.y; e[6 + i] += g * a.z; }
+        for (let i = 0; i < 3; i++) {
+          for (let j = 0; j < 3; j++) M[o + 4 * i + j] = e[3 * j + i];
+          M[o + 4 * i + 3] = M[f + 4 * i + 3] + (M[f + 4 * i] - e[i]) * at[0] + (M[f + 4 * i + 1] - e[3 + i]) * at[1] + (M[f + 4 * i + 2] - e[6 + i]) * at[2];
+        }
+        return;
+      }
+      for (let i = 0; i < 12; i++) M[o + i] = M[f + i];
+      for (let i = 0; i < 12; i += 4) M[o + i + 3] += (M[t + i] - M[f + i]) * at[0] + (M[t + i + 1] - M[f + i + 1]) * at[1] + (M[t + i + 2] - M[f + i + 2]) * at[2] + M[t + i + 3] - M[f + i + 3];
+    });
     bt.set(M);
     this.bodyTex.needsUpdate = true;
     if (this.cutaway) this.updateCut();
