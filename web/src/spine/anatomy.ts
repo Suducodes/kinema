@@ -57,6 +57,8 @@ export function fullBodySource(e: FullBodyEngine): AnatomySource {
 const NIOSH_AL = 3400, NIOSH_MPL = 6400;
 
 interface Header { arrays: Record<string, { off: number; len: number; type: string }>; [k: string]: unknown }
+/** Bump when a muscles_lod*.bin changes: browsers keep the old file by its address and would show it with the new code. */
+const MUSCLES_V = 3;
 async function fetchBin(url: string) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}: ${res.status}`);
@@ -148,7 +150,7 @@ export class AnatomyView {
 
   /** `dir`: the folder of the assets under `base` ('anatomy', or 'anatomy/live' for the Motion Twin). */
   async load(base: string, lod: 0 | 1, dir = 'anatomy') {
-    const [sh, ml] = await Promise.all([fetchBin(`${base}${dir}/shared.bin`), fetchBin(`${base}${dir}/muscles_lod${lod}.bin`)]);
+    const [sh, ml] = await Promise.all([fetchBin(`${base}${dir}/shared.bin`), fetchBin(`${base}${dir}/muscles_lod${lod}.bin?v=${MUSCLES_V}`)]);
     const H = sh.head as Header & { ns: number; nbody: number; nu: number; acts: string[]; box: { lo: number[]; size: number[] }; discs: string[]; muscles: { name: string; acts: string[] }[]; bodyNames: string[]; boneBodies: string[]; scaleK?: number };
     this.ns = H.ns; this.nbody = H.nbody; this.nu = H.nu; this.muscleInfo = H.muscles;
     this.bodyNames = H.bodyNames; this.boneBodyNames = new Set(H.boneBodies); this.lenScale0 = H.scaleK ?? 1;
