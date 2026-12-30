@@ -127,7 +127,8 @@ async function main() {
       setStatus('Starting camera');
       await tracker.init(base, (s) => setStatus(s));
       await tracker.start(video, facing);
-      source = 'camera'; playing = true;
+      await tracker.model.connect();
+      source = 'camera'; playing = true; body.forget();
       body.setHeight(tracker.userHeight);
       document.body.classList.add('camera-on');
       cameraButtons(true);
@@ -168,7 +169,7 @@ async function main() {
   actions.calib = () => { if (source === 'camera') runCalibration(); else calibrateDemo(); };
 
   // ---------- processing one frame ----------
-  let lastImage: { x: number; y: number; v: number }[] | null = null, quality = 1, feet = 1, lastSeen = 0;
+  let lastImage: { x: number; y: number; v: number }[] | null = null, quality = 1, feet = 1, lastSeen = 0, by: Tracked['by'] = 'MediaPipe';
   const fpsTimes: number[] = [];
   const process = (f: Frame) => {
     const now = performance.now() / 1000;
@@ -614,10 +615,13 @@ async function main() {
       if (source === 'demo') { demoT += dt; process(smoother.apply(demo.frame(demoT).frame)); }
       else {
         const now = performance.now();
+        // the X-ray mirror needs the outline of the very picture it draws on; the pilot measures the tracker everyone has
+        tracker.basic = mirrorOn || !!pilotHook;
         const tr = tracker.detect(video, now, mirrorOn ? () => scene.grabMirror(video) : undefined);
         if (mirrorOn && tr !== undefined) scene.setMirrorMask(tr?.mask ?? null);
         if (tr) {
-          lastImage = tr.image; quality = tr.quality; feet = tr.feet; lastSeen = now / 1000;
+          if (body.follow(tr.by) && !calibUntil) runCalibration();   // the other tracker took over
+          by = tr.by; lastImage = tr.image; quality = tr.quality; feet = tr.feet; lastSeen = now / 1000;
           process(tr.frame); follow(tr.image); frameVideo();
           pilotHook?.(tr);
           if (mirrorOn) fitMirror(tr.image, tr.mask);
@@ -666,7 +670,7 @@ async function main() {
     $('peek').innerHTML = `<span>${$('coach-title').textContent} <b>${coach.reps.length}</b> reps</span><span>Knee R <b>${kn[0].toFixed(0)}°</b> L <b>${kn[1].toFixed(0)}°</b></span><span>Load R <b>${(phys.res.R.grf.y / phys.bodyWeight).toFixed(2)}</b> L <b>${(phys.res.L.grf.y / phys.bodyWeight).toFixed(2)}</b></span>`;
     // status and framing hints
     const fps = fpsTimes.length, cameraLive = source === 'camera';
-    $('status-q').textContent = cameraLive ? `tracking ${(quality * 100).toFixed(0)}%` : 'synthetic motion';
+    $('status-q').textContent = cameraLive ? `${by} · ${(quality * 100).toFixed(0)}% seen` : 'synthetic motion';
     $('status-q').classList.toggle('warn', cameraLive && quality < 0.6);
     $('status-fps').textContent = `${fps} fps`;
     if (cameraLive) {

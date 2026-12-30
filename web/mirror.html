@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live body test · KINEMA</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.45 system-ui, sans-serif; }
+    body { margin: 0; height: 100dvh; display: grid; grid-template-rows: minmax(0, 1fr) auto; background: #0b0f12; color: #e8eef2; }
+    main { position: relative; min-height: 0; overflow: hidden; display: grid; place-items: center; }
+    canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; object-fit: contain; }
+    canvas.flip { transform: scaleX(-1); }
+    #msg { position: absolute; padding: 10px 16px; border-radius: 10px; background: #0b0f12cc; max-width: 36em; text-align: center; }
+    #msg:empty { display: none; }
+    footer { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 10px 14px; border-top: 1px solid #223; }
+    button { font: inherit; color: inherit; background: #1a232a; border: 1px solid #33424d; border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+    button:hover { background: #24313a; } button:focus-visible { outline: 2px solid #6bc3ff; } button[aria-pressed="true"] { background: #17506f; }
+    small { flex-basis: 100%; color: #8296a3; } #hud { font-variant-numeric: tabular-nums; color: #a9bac6; }
+  </style>
+</head>
+<body>
+  <main><canvas id="view" aria-label="Your camera with your muscles and bones drawn on top"></canvas><div id="msg" role="status">Loading</div></main>
+  <footer>
+    <button id="start">Start camera</button>
+    <button id="tight" aria-pressed="false" title="Off: live, with the least delay. On: the picture is shown about half a second late, so the body fits it more closely.">Tight fit</button>
+    <button id="muscles" aria-pressed="true">Muscles</button>
+    <button id="face" aria-pressed="true" title="The muscles of your face, scalp and jaw. They turn with your head but do not copy your expressions.">Face muscles</button>
+    <button id="again">New person</button>
+    <span id="hud"></span>
+    <small>Standard anatomy fitted to an estimated body, not a scan of you. Research use, not a diagnosis. Anatomy: Z-Anatomy (CC BY-SA 4.0), OpenSim. Body: SAM 3D Body, InstantHMR.</small>
+  </footer>
+  <video id="cam" muted playsinline hidden></video>
+  <script type="module" src="/src/live/samlive.ts"></script>
+</body>
+</html>

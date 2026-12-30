@@ -259,6 +259,10 @@
         <li><b>Tracking.</b> MediaPipe Pose Landmarker finds 33 body points in 3D from one camera, on this device. Each point is
           smoothed with a One Euro filter, harder for the face, for depth and for points the model can barely see. Legs out of view
           settle into relaxed standing rather than following the model's guesses.</li>
+        <li><b>Body model, only with the local tracker program.</b> When KINEMA's tracker runs on this computer (NVIDIA graphics card), the
+          joints come from InstantHMR on every camera picture, corrected by SAM 3D Body a few times a second, and MediaPipe only finds the
+          person and the hands. The video goes to that program on this computer and nowhere else. The status line names the tracker in use.
+          The X-ray mirror and the pilot mode always use MediaPipe.</li>
         <li><b>Skeleton.</b> Each bone of the Lenhart 2015 OpenSim full-body model is placed by aligning its real body frame to the
           tracked points, chained joint to joint. The whole skeleton is scaled by one factor from your height, so it keeps adult
           proportions; the points only give directions.</li>
@@ -294,7 +298,7 @@
         <li><b>Not medical advice.</b> Coaching cues describe movement; they do not diagnose or prescribe.</li>
       </ul>
       <h3>Credits</h3>
-      <p>OpenSim (Stanford) and OpenSim JAM (Smith; Lenhart et al. 2015, Ann Biomed Eng 43:2675). MediaPipe Pose (Google).
+      <p>OpenSim (Stanford) and OpenSim JAM (Smith; Lenhart et al. 2015, Ann Biomed Eng 43:2675). MediaPipe Pose (Google). SAM 3D Body (Meta) and InstantHMR, only with the local tracker program.
         One Euro filter (Casiez et al. 2012). Rendering three.js.</p>
     </div>
     <form method="dialog"><button>Close</button></form>

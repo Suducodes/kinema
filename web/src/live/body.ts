@@ -25,6 +25,8 @@ export interface Frame {
   t: number;
   /** Hand tracking: 21 points per hand (MediaPipe hand order, our axes; only directions are used). */
   hands?: Partial<Record<Side, THREE.Vector3[]>>;
+  /** The landmarks are true joint centres: limbs take their direction from them alone, not from where the twin's own joints ended up. */
+  joints?: boolean;
 }
 
 /** `warp`: applied after the pose, for display only (the X-ray mirror fits each segment to the person in the image). */
@@ -179,6 +181,18 @@ export class Body {
     this.needStanding = true;   // the next frame (still standing) records the standing pelvis height
   }
   private needStanding = false;
+  /** Each tracker has its own scale and its own idea of upright. Returns whether this one still has to be calibrated. */
+  follow(by: string) {
+    if (by === this.by) return false;
+    this.kept[this.by] = [this.heightGain, this.leanOffset];
+    const k = this.kept[by];
+    [this.heightGain, this.leanOffset] = k ?? [1, 0]; this.by = by;
+    return !k;
+  }
+  /** Forget the trackers' calibrations: a new person. */
+  forget() { this.kept = {}; this.by = ''; }
+  private by = '';
+  private kept: Record<string, [number, number]> = {};
 
   /** Reconstruct every segment from one frame of landmarks. */
   update(f: Frame) {
@@ -237,7 +251,7 @@ export class Body {
       // ---- femur: direction hip -> knee; lateral from the pelvis, turning with the knee's bending plane
       const hip = toWorld('pelvis', R ? r.hipR : r.hipL);
       const kneeLM = P(iKnee), ankLM = P(iAnk);
-      const thigh = kneeLM.clone().sub(hip), shank = ankLM.clone().sub(kneeLM);
+      const thigh = kneeLM.clone().sub(f.joints ? P(R ? LM.rHip : LM.lHip) : hip), shank = ankLM.clone().sub(kneeLM);
       const bend = thigh.angleTo(shank);
       const plane = new THREE.Vector3().crossVectors(thigh, shank).normalize();
       if (plane.dot(zP) < 0) plane.negate();
@@ -246,7 +260,7 @@ export class Body {
       place(`femur_${s}`, hip, q, sc.femur);
       const knee = toWorld(`femur_${s}`, r[`knee_${s}`]);
       // ---- tibia: knee -> ankle, lateral from the femur
-      alignQuat(r[`ankleT_${s}`], new THREE.Vector3(0, 0, 1), ankLM.clone().sub(knee), axis(`femur_${s}`, new THREE.Vector3(0, 0, 1)), q);
+      alignQuat(r[`ankleT_${s}`], new THREE.Vector3(0, 0, 1), ankLM.clone().sub(f.joints ? kneeLM : knee), axis(`femur_${s}`, new THREE.Vector3(0, 0, 1)), q);
       place(`tibia_${s}`, knee, q, sc.tibia);
       const ankle = toWorld(`tibia_${s}`, r[`ankleT_${s}`]);
       // ---- foot: heel -> toe; lateral is the tibia's lateral made horizontal (a planted foot stays flat
@@ -264,14 +278,14 @@ export class Body {
       const iEl = R ? LM.rEl : LM.lEl, iWr = R ? LM.rWr : LM.lWr;
       const iIdx = R ? LM.rIndex : LM.lIndex, iPk = R ? LM.rPinky : LM.lPinky;
       const shoulder = toWorld('torso', R ? r.shoulderR : r.shoulderL);
-      const upper = P(iEl).clone().sub(shoulder), fore = P(iWr).clone().sub(P(iEl));
+      const upper = P(iEl).clone().sub(f.joints ? P(R ? LM.rSh : LM.lSh) : shoulder), fore = P(iWr).clone().sub(P(iEl));
       const ePlane = new THREE.Vector3().crossVectors(upper, fore).normalize();
       if (ePlane.dot(zT) < 0) ePlane.negate();
       const eLat = zT.clone().lerp(ePlane, smooth(0.35, 0.9, upper.angleTo(fore))).normalize();
       alignQuat(r[`elbow_${s}`], new THREE.Vector3(0, 0, 1), upper, eLat, q);
       place(`humerus_${s}`, shoulder, q, sc.humerus);
       const elbow = toWorld(`humerus_${s}`, r[`elbow_${s}`]);
-      const wrist = this.placeForearmAndHand(s, elbow, P(iWr), f.hands?.[s], P(iIdx), P(iPk));
+      const wrist = this.placeForearmAndHand(s, elbow, P(iWr), f.hands?.[s], P(iIdx), P(iPk), f.joints ? fore : P(iWr).clone().sub(elbow));
       pts[`shoulder_${s}`] = shoulder; pts[`elbow_${s}`] = elbow; pts[`wrist_${s}`] = wrist;
 
       this.computeAngles(s);
@@ -280,7 +294,9 @@ export class Body {
 
     // ---- vertical placement: feet on the floor, or the image-measured lift when airborne
     const lowest = (s: Side) => Math.min(pts[`heel_${s}`].y, pts[`toe_${s}`].y, pts[`ankle_${s}`].y - 0.05 * sc.foot);
-    let dy = -Math.min(lowest('R'), lowest('L'));
+    // kneeling or lying down, another part is the lowest: its joint less the flesh around it (m, roughly)
+    const rest = Object.entries({ knee: 0.05, hip: 0.1, shoulder: 0.07, elbow: 0.04, wrist: 0.03 }).flatMap(([k, r]) => SIDES.map((s) => pts[`${k}_${s}`].y - r));
+    let dy = -Math.min(lowest('R'), lowest('L'), pts.headTop.y, ...rest);
     if (this.needStanding) { this.standingPelvisY = S.pelvis.pos.y + dy; this.needStanding = false; }
     else if (f.lift !== null && this.calibrated && f.lift > 0.05) {
       // airborne only when the image shows the pelvis above its standing height (impossible in a squat)
@@ -308,11 +324,11 @@ export class Body {
    * segment, chained from the knuckles out. Returns the wrist joint centre.
    */
   private placeForearmAndHand(s: Side, elbow: THREE.Vector3, wristLM: THREE.Vector3, hand: THREE.Vector3[] | undefined,
-    idxLM: THREE.Vector3, pinkyLM: THREE.Vector3) {
+    idxLM: THREE.Vector3, pinkyLM: THREE.Vector3, fore: THREE.Vector3) {
     const A = this.meta.arm[s], S = this.seg, r = this.ref, Z = new THREE.Vector3(0, 0, 1);
     const sc = this.scale.forearm, q = new THREE.Quaternion();
     // ulna: a hinge about the humerus' lateral axis (the forearm turns through the radius, not the ulna)
-    alignQuat(r[`wrist_${s}`], Z, wristLM.clone().sub(elbow), Z.clone().applyQuaternion(S[`humerus_${s}`].quat), q);
+    alignQuat(r[`wrist_${s}`], Z, fore, Z.clone().applyQuaternion(S[`humerus_${s}`].quat), q);
     const U = S[`forearm_${s}`]; U.pos.copy(elbow); U.quat.copy(q); U.scale = sc;
     // radius: the roll that best turns the model's knuckle line onto the tracked one, about the radioulnar axis
     const ax = v3(A.prosup.axis).normalize(), piv = v3(A.prosup.pivot);
